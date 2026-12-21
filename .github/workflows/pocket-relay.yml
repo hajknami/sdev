@@ -25,18 +25,120 @@ jobs:
           #include <pthread.h>
           #include <stdint.h>
           #include <signal.h>
+          #include <ifaddrs.h>
+          #include <net/if.h>
+          #include <stdatomic.h>
+          #include <sys/time.h>
+          #include <time.h>
           #ifndef TEST
-          #define HOST "172.20.10.1"
           #define PORT 8181
+          #define HOT_PORT 8181
+          #define SCAN_MS 1200
           #else
-          #define HOST "127.0.0.1"
           #define PORT 18181
+          #define HOT_PORT 18183
+          #define SCAN_MS 60
+          static _Atomic int test_hotspot;
+          void bridge_test_hotspot(int available){atomic_store(&test_hotspot,available);}
           #endif
+          
+          enum { MODE_AUTO, MODE_HOTSPOT, MODE_WIFI, MODE_CELLULAR };
+          enum { STOPPED, WAIT_HOTSPOT, HOTSPOT_READY, LOCAL_ONLY, HOTSPOT_ERROR };
           static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
-          static int listener=-1, clients[96], generation;
-          static in_addr_t allowed;
+          static int local_fd=-1, hot_fd=-1, clients[96], hot_error, mode=MODE_AUTO, trust=2;
+          static unsigned generation, hot_epoch;
+          static unsigned client_generation[96],client_hot_epoch[96];
+          struct hotspot {in_addr_t addr, mask; unsigned index;};
+          static struct hotspot bound;
           static char recent[12][256];
           static int total;
+          
+          static int wanted(int m){return m==MODE_AUTO || m==MODE_HOTSPOT;}
+          static in_addr_t trusted_address(struct hotspot h, int last){
+           uint32_t mask=ntohl(h.mask), self=ntohl(h.addr), net=self&mask;
+           if(mask!=0xfffffff0u || last<2 || last>14 || (net|(uint32_t)last)==self)return 0;
+           return htonl(net|(uint32_t)last);
+          }
+          static int allow_peer(int hot,struct in_addr ip){
+           if(!hot)return ip.s_addr==htonl(INADDR_LOOPBACK);
+           return ip.s_addr==trusted_address(bound,trust) && ip.s_addr!=0;
+          }
+          static uint64_t ticks(void){
+           struct timespec t={0,0};clock_gettime(CLOCK_MONOTONIC,&t);
+           return ((uint64_t)t.tv_sec)*1000u+(uint64_t)t.tv_nsec/1000000u;
+          }
+          #ifdef TEST
+          int bridge_test_trusted(int last,const char *ip){
+           struct in_addr a;
+           struct hotspot h={htonl(0xac140a01u),htonl(0xfffffff0u),1};
+           return inet_pton(AF_INET,ip,&a)==1 && a.s_addr!=0 && a.s_addr==trusted_address(h,last);
+          }
+          #endif
+          static int scan_hotspot(struct hotspot *out){
+          #ifdef TEST
+           if(!atomic_load(&test_hotspot))return 0;
+           #ifdef __APPLE__
+           *out=(struct hotspot){htonl(0x7f000001u),htonl(0xfffffff0u),1};
+           #else
+           *out=(struct hotspot){htonl(0x7f000011u),htonl(0xfffffff0u),1};
+           #endif
+           return 1;
+          #else
+           struct ifaddrs *all=NULL;
+           if(getifaddrs(&all)<0)return 0;
+           int found=0;
+           for(struct ifaddrs *i=all;i;i=i->ifa_next){
+            if(!i->ifa_addr || i->ifa_addr->sa_family!=AF_INET || !i->ifa_netmask || !i->ifa_name)continue;
+            if(!(i->ifa_flags&IFF_UP) || (i->ifa_flags&(IFF_LOOPBACK|IFF_POINTOPOINT)))continue;
+            // iOS's standard Personal Hotspot IPv4 bridge, never an arbitrary LAN/VPN address.
+            if(strncmp(i->ifa_name,"bridge",6))continue;
+            const char *suffix=i->ifa_name+6;
+            if(!*suffix || suffix[strspn(suffix,"0123456789")])continue;
+            in_addr_t addr=((struct sockaddr_in*)i->ifa_addr)->sin_addr.s_addr;
+            in_addr_t mask=((struct sockaddr_in*)i->ifa_netmask)->sin_addr.s_addr;
+            if(addr!=htonl(0xac140a01u) || mask!=htonl(0xfffffff0u))continue;
+            unsigned index=if_nametoindex(i->ifa_name);
+            if(!index)continue;
+            if(found && index!=out->index){found=0;break;} // Ambiguous: stay local.
+            *out=(struct hotspot){addr,mask,index};found=1;
+           }
+           freeifaddrs(all);
+           return found;
+          #endif
+          }
+          static int make_listener(in_addr_t address, int port, unsigned ifindex){
+           int fd=socket(AF_INET,SOCK_STREAM,0),one=1;
+           if(fd<0)return -1;
+           struct sockaddr_in a={0};
+           a.sin_family=AF_INET;a.sin_port=htons(port);a.sin_addr.s_addr=address;
+          #ifdef __APPLE__
+           a.sin_len=sizeof a;
+          #endif
+           if(setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&one,sizeof one)<0)goto fail;
+          #if defined(__APPLE__) && !defined(TEST)
+           if(ifindex && setsockopt(fd,IPPROTO_IP,IP_BOUND_IF,&ifindex,sizeof ifindex)<0)goto fail;
+          #else
+           (void)ifindex;
+          #endif
+           if(fcntl(fd,F_SETFL,O_NONBLOCK)<0 || bind(fd,(struct sockaddr*)&a,sizeof a)<0 || listen(fd,64)<0)goto fail;
+           return fd;
+           fail:{int e=errno;close(fd);errno=e;return -1;}
+          }
+          static void close_hot_locked(void){
+           if(hot_fd<0)return;
+           close(hot_fd);hot_fd=-1;memset(&bound,0,sizeof bound);hot_epoch++;
+           for(int i=0;i<96;i++)if(clients[i]>=0&&client_hot_epoch[i])shutdown(clients[i],SHUT_RDWR);
+          }
+          int bridge_status(char *out,int length){
+           pthread_mutex_lock(&lock);
+           int state=local_fd<0?STOPPED:hot_fd>=0?HOTSPOT_READY:!wanted(mode)?LOCAL_ONLY:hot_error?HOTSPOT_ERROR:WAIT_HOTSPOT;
+           if(out&&length>0){
+            out[0]=0;
+            if(state!=STOPPED){struct in_addr a={hot_fd>=0?bound.addr:htonl(INADDR_LOOPBACK)};inet_ntop(AF_INET,&a,out,(socklen_t)length);}
+           }
+           pthread_mutex_unlock(&lock);
+           return state;
+          }
           int recent_host(int i,char *out){
            pthread_mutex_lock(&lock);
            if(i>=0&&i<12)strcpy(out,recent[i]);
@@ -44,12 +146,11 @@ jobs:
            pthread_mutex_unlock(&lock);
            return n;
           }
-          #include <stdatomic.h>
           static _Atomic unsigned long long bytes[2];
           unsigned long long traffic(int index){return atomic_load(&bytes[index==1]);}
           int active_count(void){
            pthread_mutex_lock(&lock);int n=0;
-           if(listener>=0)for(int i=0;i<96;i++)n+=clients[i]>=0;
+           if(local_fd>=0)for(int i=0;i<96;i++)n+=clients[i]>=0&&client_generation[i]==generation;
            pthread_mutex_unlock(&lock);return n;
           }
           static int sendall(int fd,const char *s,int n){
@@ -84,7 +185,7 @@ jobs:
           }
           static void *serve(void *arg){
            int slot=(int)(intptr_t)arg;
-           pthread_mutex_lock(&lock);int c=clients[slot],g=generation;pthread_mutex_unlock(&lock);
+           pthread_mutex_lock(&lock);int c=clients[slot];unsigned g=client_generation[slot],epoch=client_hot_epoch[slot];pthread_mutex_unlock(&lock);
            int s=-1; char h[16385],host[256],target[8193],method[16],ver[16],buf[16384];int n=0;
            timeoutfd(c);
            while(n<16384){if(recv(c,h+n,1,0)!=1||!h[n])goto done;n++;if(n>=4&&!memcmp(h+n-4,"\r\n\r\n",4))break;}
@@ -103,7 +204,7 @@ jobs:
            strcpy(host,name);
            s=dial(host,tunnel?"443":"80");if(s<0){reply(c,502);goto done;}
            timeoutfd(s);
-           pthread_mutex_lock(&lock);int valid=g==generation;
+           pthread_mutex_lock(&lock);int valid=g==generation&&(!epoch||epoch==hot_epoch);
            if(valid){memmove(recent[1],recent[0],11*256);strcpy(recent[0],host);total++;}
            pthread_mutex_unlock(&lock);if(!valid)goto done;
            if(tunnel){
@@ -124,54 +225,120 @@ jobs:
            done:if(s>=0)close(s);
            pthread_mutex_lock(&lock);clients[slot]=-1;close(c);pthread_mutex_unlock(&lock);return NULL;
           }
-          static void *loop(void *arg){
-           int g=(int)(intptr_t)arg;
-           for(;;){
-           pthread_mutex_lock(&lock);
-           if(g!=generation){pthread_mutex_unlock(&lock);break;}
+          static void accept_one_locked(int fd,int hot){
            struct sockaddr_in peer={0};socklen_t n=sizeof peer;
-           int c=accept(listener,(struct sockaddr*)&peer,&n);
-           if(c>=0){
+           int c=accept(fd,(struct sockaddr*)&peer,&n);
+           if(c<0)return;
            int i=0;while(i<96&&clients[i]>=0)i++;
-           if(i==96||peer.sin_addr.s_addr!=allowed)close(c);
-           else{fcntl(c,F_SETFL,0);clients[i]=c;pthread_t t;
-           if(pthread_create(&t,NULL,serve,(void*)(intptr_t)i)){clients[i]=-1;close(c);}else pthread_detach(t);}
+           if(i==96 || n<sizeof peer || peer.sin_family!=AF_INET || !allow_peer(hot,peer.sin_addr) || fcntl(c,F_SETFL,0)<0){close(c);return;}
+           clients[i]=c;client_generation[i]=generation;client_hot_epoch[i]=hot?hot_epoch:0;
+           pthread_t t;
+           if(pthread_create(&t,NULL,serve,(void*)(intptr_t)i)){clients[i]=-1;close(c);}else pthread_detach(t);
+          }
+          static void *loop(void *arg){
+           unsigned g=(unsigned)(uintptr_t)arg;uint64_t next_scan=0;
+           for(;;){
+            pthread_mutex_lock(&lock);
+            if(g!=generation || local_fd<0){pthread_mutex_unlock(&lock);break;}
+            int should_scan=wanted(mode)&&ticks()>=next_scan;
+            pthread_mutex_unlock(&lock);
+            struct hotspot candidate={0};
+            int found=should_scan?scan_hotspot(&candidate):0;
+            pthread_mutex_lock(&lock);
+            if(g!=generation || local_fd<0){pthread_mutex_unlock(&lock);break;}
+            if(should_scan){
+             next_scan=ticks()+SCAN_MS;
+             if(!found || (hot_fd>=0 && (bound.addr!=candidate.addr || bound.mask!=candidate.mask || bound.index!=candidate.index)))close_hot_locked();
+             hot_error=0;
+             if(found && hot_fd<0 && trusted_address(candidate,trust)){
+              hot_fd=make_listener(candidate.addr,HOT_PORT,candidate.index);
+              if(hot_fd>=0){bound=candidate;hot_epoch++;}
+              else hot_error=errno!=EADDRNOTAVAIL;
+             }
+            }
+            struct pollfd pair[2]={{local_fd,POLLIN,0},{hot_fd,POLLIN,0}};
+            int wait=SCAN_MS;
+            if(wanted(mode)){
+             uint64_t now=ticks();
+             if(now>=next_scan)wait=0;else wait=(int)(next_scan-now);
+            }
+            pthread_mutex_unlock(&lock);
+            int ready=poll(pair,2,wait);
+            if(ready<=0)continue;
+            pthread_mutex_lock(&lock);
+            if(g==generation && local_fd==pair[0].fd && (pair[0].revents&POLLIN))accept_one_locked(local_fd,0);
+            if(g==generation && hot_fd>=0 && hot_fd==pair[1].fd && (pair[1].revents&POLLIN))accept_one_locked(hot_fd,1);
+            pthread_mutex_unlock(&lock);
            }
-           pthread_mutex_unlock(&lock);if(c<0)usleep(30000);
-           }return NULL;
+           return NULL;
           }
           void bridge_stop(void){
            pthread_mutex_lock(&lock);
-           if(listener>=0){generation++;close(listener);listener=-1;
-           for(int i=0;i<96;i++)if(clients[i]>=0)shutdown(clients[i],SHUT_RDWR);}
+           if(local_fd>=0){
+            generation++;close(local_fd);local_fd=-1;close_hot_locked();
+            for(int i=0;i<96;i++)if(clients[i]>=0)shutdown(clients[i],SHUT_RDWR);
+           }
+           hot_error=0;
            pthread_mutex_unlock(&lock);
           }
-          int bridge_start(int last){
-           if(last<2||last>14)return -1;
+          int bridge_start(int setting,int last){
+           if(setting<MODE_AUTO||setting>MODE_CELLULAR)return EINVAL;
            bridge_stop();signal(SIGPIPE,SIG_IGN);
            pthread_mutex_lock(&lock);
            if(!generation)memset(clients,0xff,sizeof clients);
-           generation++;
-           allowed=htonl(ntohl(inet_addr(HOST))+last-1);
-          #ifdef TEST
-           allowed=inet_addr(HOST);
-          #endif
-           struct sockaddr_in a={0};a.sin_family=AF_INET;a.sin_port=htons(PORT);a.sin_addr.s_addr=inet_addr(HOST);
-          #ifdef __APPLE__
-           a.sin_len=sizeof a;
-          #endif
-           int fd=socket(AF_INET,SOCK_STREAM,0),one=1;
-           setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&one,sizeof one);
-           if(fd<0||bind(fd,(struct sockaddr*)&a,sizeof a)||listen(fd,64)||fcntl(fd,F_SETFL,O_NONBLOCK)<0)goto fail;
-           total=0;memset(recent,0,sizeof recent);listener=fd;pthread_t t;
-           if(pthread_create(&t,NULL,loop,(void*)(intptr_t)generation))goto fail;
+           generation++;mode=setting;trust=last>=2&&last<=14?last:2;
+           local_fd=make_listener(htonl(INADDR_LOOPBACK),PORT,0);
+           if(local_fd<0){int e=errno;pthread_mutex_unlock(&lock);return e;}
+           total=0;memset(recent,0,sizeof recent);pthread_t t;
+           int e=pthread_create(&t,NULL,loop,(void*)(uintptr_t)generation);
+           if(e){close(local_fd);local_fd=-1;pthread_mutex_unlock(&lock);return e;}
            pthread_detach(t);pthread_mutex_unlock(&lock);return 0;
-           fail:if(fd>=0)close(fd);listener=-1;pthread_mutex_unlock(&lock);return -1;
           }
           SOURCE
           cat > App.swift <<'SOURCE'
           import SwiftUI
           import AVFoundation
+          import Darwin
+
+          private enum ListenMode: Int, CaseIterable, Identifiable {
+              case automatic, hotspot, wifi, cellular
+              var id: Int { rawValue }
+              var title: String {
+                  switch self {
+                  case .automatic: return "Automatic"
+                  case .hotspot: return "Hotspot"
+                  case .wifi: return "Wi-Fi"
+                  case .cellular: return "Cellular"
+                  }
+              }
+              var supportsHotspot: Bool { self == .automatic || self == .hotspot }
+          }
+
+          private struct Endpoint {
+              let code: Int32
+              let ip: String
+              init() {
+                  var address = [CChar](repeating: 0, count: 16)
+                  code = address.withUnsafeMutableBufferPointer { bridge_status($0.baseAddress, Int32($0.count)) }
+                  ip = code == 0 ? "" : String(cString: address)
+              }
+              var mainLabel: String {
+                  switch code {
+                  case 0: return "Прокси выключен"
+                  case 2: return "Прокси включён · Hotspot"
+                  default: return "Прокси включён · локально"
+                  }
+              }
+              var explanation: String {
+                  switch code {
+                  case 1: return "Локальный адрес работает. Адрес точки доступа появится, когда его создаст iOS."
+                  case 2: return "Точка доступа готова. Ноутбук может подключаться к указанному адресу."
+                  case 3: return "Доступно только на iPhone. Для ноутбука выбери Automatic или Hotspot."
+                  case 4: return "Не удалось открыть порт точки доступа. Локальный прокси работает; повторю попытку."
+                  default: return "Можно включить до подключения ноутбука."
+                  }
+              }
+          }
 
           @main
           struct PocketRelay: App {
@@ -180,6 +347,8 @@ jobs:
 
           struct Panel: View {
               @AppStorage("client") private var last = 2
+              @AppStorage("listenMode") private var listenMode = ListenMode.automatic.rawValue
+              private var selectedMode: ListenMode { ListenMode(rawValue: listenMode) ?? .automatic }
               @AppStorage("audio") private var background = true
               @State private var running = false
               @State private var player: AVAudioPlayer?
@@ -206,7 +375,13 @@ jobs:
                           Button { help = true } label: { Image(systemName:"questionmark.circle").font(.title2).frame(width:44,height:44) }
                       }.padding(.horizontal,22).padding(.vertical,14)
                       ScrollView {
-                          if stats { history } else { power }
+                          if stats {
+                              history
+                          } else {
+                              TimelineView(.periodic(from: .now, by: 0.6)) { _ in
+                                  power(Endpoint())
+                              }
+                          }
                       }
                       HStack(spacing:0) {
                           tab(false,"Прокси","power")
@@ -218,7 +393,7 @@ jobs:
                   .alert("Подключение Windows",isPresented:$help) {
                       Button("Понятно") {}
                   } message: {
-                      Text("Подключи ноут к режиму модема. В ipconfig найди IPv4 ноутбука и выбери его в настройках ниже. Включи прокси здесь. В Windows укажи ручной прокси 172.20.10.1, порт 8181. После отключения верни прежние настройки. Используй только свою точку доступа.")
+                      Text("Прокси можно включить до подключения ноутбука. Выбери Automatic или Hotspot, включи режим модема, затем в Windows укажи адрес из Pocket Relay и порт 8181. Если у ноутбука другой IPv4, укажи его окончание в поле «Доверенный IP». Используй только свою точку доступа.")
                   }
                   .sheet(isPresented:$settings) { options }
                   .onChange(of: phase) { value in
@@ -238,7 +413,7 @@ jobs:
                       }.frame(maxWidth:.infinity).padding(.bottom,5).contentShape(Rectangle())
                   }.foregroundColor(stats==selected ? blue : .gray)
               }
-              var power: some View {
+              private func power(_ endpoint: Endpoint) -> some View {
                   VStack(spacing:22) {
                       Button { if running { stop() } else { start() } } label: {
                           ZStack {
@@ -251,29 +426,52 @@ jobs:
                       }.buttonStyle(.plain).accessibilityLabel(running ? "Остановить" : "Запустить").padding(.top,46)
                       HStack {
                           Circle().fill(running ? Color.mint : .gray).frame(width:8,height:8)
-                          Text(running ? "Прокси включён" : "Прокси выключен").font(.title3.bold())
+                          Text(endpoint.mainLabel).font(.title3.bold())
                       }
                       Button { settings=true } label: {
                           HStack {
-                              Text("Модем").foregroundColor(.white)
+                              Text("Listen on").foregroundColor(.white)
                               Spacer()
-                              Text("172.20.10.1:8181").monospacedDigit()
+                              Text(selectedMode.title).foregroundColor(blue)
                               Image(systemName:"chevron.down").font(.caption.bold())
                           }.font(.subheadline.bold()).padding(16).background(base.opacity(0.38),in:RoundedRectangle(cornerRadius:16))
                               .overlay(RoundedRectangle(cornerRadius:16).stroke(Color.white.opacity(0.12)))
                       }
-                      Button("Ноутбук  ·  172.20.10.\(last)") { settings=true }.font(.subheadline)
-                      if !note.isEmpty { Text(note).font(.footnote).foregroundColor(.secondary) }
+                      VStack(spacing: 7) {
+                          if !endpoint.ip.isEmpty {
+                              Text("\(endpoint.ip):8181").font(.title3.monospacedDigit().weight(.semibold))
+                                  .textSelection(.enabled).accessibilityLabel("Адрес прокси \(endpoint.ip), порт 8181")
+                          }
+                          Text(endpoint.explanation).font(.footnote).foregroundColor(.secondary)
+                              .multilineTextAlignment(.center)
+                          if running {
+                              Text("Клиенты: \(active_count())").font(.footnote.monospacedDigit()).foregroundColor(.secondary)
+                          }
+                          if !note.isEmpty { Text(note).font(.footnote).foregroundColor(.secondary) }
+                      }
                   }.padding(.horizontal,24)
               }
               var options: some View {
                   VStack(alignment:.leading,spacing:20) {
                       HStack { Text("Подключение").font(.title2.bold()); Spacer(); Button("Готово"){settings=false} }
-                      Label("Режим модема   172.20.10.1",systemImage:"personalhotspot").foregroundColor(blue)
-                      Stepper("Ноутбук  172.20.10.\(last)",value:$last,in:2...14).disabled(running)
+                      Picker("Listen on", selection: $listenMode) {
+                          ForEach(ListenMode.allCases) { choice in
+                              Text(choice.title).tag(choice.rawValue)
+                          }
+                      }.pickerStyle(.menu).disabled(running)
+                      Text(selectedMode.supportsHotspot
+                           ? "Локально сразу, через точку доступа — как только она появится."
+                           : "Только на самом iPhone. Не открывает порт в Wi-Fi или сотовой сети.")
+                          .font(.footnote).foregroundColor(.secondary)
+                      if selectedMode.supportsHotspot {
+                          Stepper("Доверенный IP: 172.20.10.\(last)",value:$last,in:2...14).disabled(running)
+                          Text("Для старта вводить адрес не нужно. Если ноут получил другое окончание, посмотри IPv4 в ipconfig.")
+                              .font(.footnote).foregroundColor(.secondary)
+                      }
                       Toggle("Фоновое аудио",isOn:$background).disabled(running)
-                      Text(running ? "Для изменения настроек останови прокси." : "Проверь IPv4 ноутбука через ipconfig. Фоновое аудио воспроизводит тишину и расходует заряд. iOS может прервать работу.").font(.footnote).foregroundColor(.secondary)
-                  }.padding(24).presentationDetents([.medium,.large]).presentationDragIndicator(.visible)
+                      Text(running ? "Для изменения режима останови прокси." : "Фоновый режим расходует заряд. iOS может приостановить прокси.")
+                          .font(.footnote).foregroundColor(.secondary)
+                  }.padding(24).presentationDetents([.large]).presentationDragIndicator(.visible)
               }
               func metric(_ title:String,_ value:UInt64) -> some View {
                   VStack(alignment:.leading,spacing:8) {
@@ -314,12 +512,13 @@ jobs:
                       let audio = try AVAudioPlayer(contentsOf: Bundle.main.bundleURL.appendingPathComponent("quiet.wav"))
                       audio.numberOfLoops = -1
                       player = audio
-                      note = audio.play() ? "Фоновое аудио включено" : "Аудио не запустилось"
-                  } catch { note = error.localizedDescription }
+                      note = audio.play() ? "" : "Фоновое аудио не запустилось. Прокси работает на экране."
+                  } catch { note = "Фоновое аудио недоступно. Прокси работает на экране." }
               }
               func start() {
-                  guard bridge_start(Int32(last)) == 0 else {
-                      note = "Не удалось открыть 172.20.10.1:8181. Подключи ноут к режиму модема и проверь порт."
+                  let error = bridge_start(Int32(selectedMode.rawValue),Int32(min(14,max(2,last))))
+                  guard error == 0 else {
+                      note = error == EADDRINUSE ? "Локальный порт 8181 уже занят. Закрой приложение, которое его использует." : "Не удалось открыть локальный порт 8181 (ошибка \(error))."
                       return
                   }
                   up=traffic(0); down=traffic(1)
@@ -338,6 +537,156 @@ jobs:
           }
           SOURCE
           set -eu
+          clang -dynamiclib -pthread -O2 -Wall -Wextra -Werror -DTEST proxy.c -o libpocket-test.dylib
+          python3 - <<'PYTEST'
+          import ctypes as C
+          import sys
+          import socket
+          import threading
+          import time
+
+          b = C.CDLL('./libpocket-test.dylib')
+          b.bridge_start.argtypes = [C.c_int, C.c_int]
+          b.bridge_stop.restype = None
+          b.bridge_test_hotspot.argtypes = [C.c_int]
+          b.bridge_test_hotspot.restype = None
+          b.bridge_status.argtypes = [C.POINTER(C.c_char), C.c_int]
+          b.bridge_test_trusted.argtypes = [C.c_int, C.c_char_p]
+          b.traffic.argtypes = [C.c_int]
+          b.traffic.restype = C.c_ulonglong
+          local = ('127.0.0.1', 18181)
+          on_mac = sys.platform == 'darwin'
+          hot = ('127.0.0.1' if on_mac else '127.0.0.17', 18183)
+
+          def status():
+              addr = C.create_string_buffer(16)
+              return b.bridge_status(addr, len(addr)), addr.value.decode()
+
+          def wait_state(code, host=''):
+              for _ in range(120):
+                  if status() == (code, host):
+                      return
+                  time.sleep(0.02)
+              raise AssertionError(('expected state', code, host, 'last', status()))
+
+          def unavailable(endpoint):
+              try:
+                  s = socket.create_connection(endpoint, timeout=0.4)
+              except ConnectionRefusedError:
+                  return
+              else:
+                  s.close()
+                  raise AssertionError(('listener should be closed', endpoint))
+
+          def denied(endpoint):
+              with socket.create_connection(endpoint, timeout=0.8) as s:
+                  try:
+                      s.sendall(b'CONNECT 127.0.0.1:443 HTTP/1.1\r\n\r\n')
+                      assert s.recv(64) == b''
+                  except (ConnectionResetError, BrokenPipeError):
+                      return
+
+          def echo_client(c):
+              try:
+                  with c:
+                      while (data := c.recv(4096)):
+                          c.sendall(data)
+              except OSError:
+                  pass
+
+          def echo_loop(server):
+              try:
+                  while True:
+                      c, _ = server.accept()
+                      threading.Thread(target=echo_client, args=(c,), daemon=True).start()
+              except OSError:
+                  return
+
+          def tunnel(endpoint, source=None):
+              s = socket.create_connection(endpoint, timeout=1.5, source_address=source)
+              req = b'CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n'
+              s.sendall(req)
+              out = b''
+              while not out.endswith(b'\r\n\r\n'):
+                  chunk = s.recv(1)
+                  if not chunk:
+                      raise AssertionError('socket closed before header')
+                  out += chunk
+              assert out == b'HTTP/1.1 200 Connection Established\r\n\r\n', out
+              return s
+
+          def roundtrip(sock, data):
+              sock.sendall(data)
+              out = b''
+              while len(out) < len(data):
+                  chunk = sock.recv(len(data) - len(out))
+                  if not chunk:
+                      raise AssertionError('socket closed before echo')
+                  out += chunk
+              assert out == data
+
+          # Pure ACL regressions on standard hotspot addressing (not test fixture values).
+          assert b.bridge_test_trusted(2, b'172.20.10.2')
+          assert b.bridge_test_trusted(14, b'172.20.10.14')
+          for ip in (b'172.20.10.1', b'172.20.10.3', b'172.20.10.15', b'172.20.11.2', b'0.0.0.0'):
+              assert not b.bridge_test_trusted(2, ip), ip
+          assert not b.bridge_test_trusted(15, b'172.20.10.15')
+          assert not b.bridge_test_trusted(1, b'172.20.10.1')
+
+          with socket.socket() as upstream:
+              upstream.bind(('127.0.0.1', 18182))
+              upstream.listen()
+              threading.Thread(target=echo_loop, args=(upstream,), daemon=True).start()
+              try:
+                  # Start is independently useful before any external peer or interface exists.
+                  b.bridge_test_hotspot(0)
+                  assert b.bridge_start(0, 2) == 0
+                  assert status() == (1, local[0])
+                  assert b.active_count() == 0
+                  unavailable(hot)
+                  resident = tunnel(local)
+                  roundtrip(resident, b'no-client-start')
+                  # A conflicting Hotspot port is not falsely marked ready.
+                  with socket.socket() as busy:
+                      busy.bind(hot)
+                      busy.listen()
+                      b.bridge_test_hotspot(1)
+                      wait_state(4, local[0])
+                      roundtrip(resident, b'local-despite-conflict')
+                  wait_state(2, hot[0])
+                  denied(hot)
+                  if not on_mac:
+                      with tunnel(hot, ('127.0.0.18', 0)) as trusted:
+                          roundtrip(trusted, b'allowed-peer')
+                  roundtrip(resident, b'local-after-appearance')
+                  old_bytes = b.traffic(0)
+                  b.bridge_test_hotspot(0)
+                  wait_state(1, local[0])
+                  unavailable(hot)
+                  roundtrip(resident, b'local-after-loss')
+                  assert b.traffic(0) >= old_bytes
+                  b.bridge_test_hotspot(1)
+                  wait_state(2, hot[0])
+                  roundtrip(resident, b'local-after-return')
+                  b.bridge_stop()
+                  wait_state(0)
+                  unavailable(local)
+                  unavailable(hot)
+                  resident.close()
+                  for local_mode in (2, 3):
+                      assert b.bridge_start(local_mode, 2) == 0
+                      assert status() == (3, local[0])
+                      time.sleep(0.16)
+                      unavailable(hot)
+                      with tunnel(local) as c:
+                          roundtrip(c, b'local-only')
+                      b.bridge_stop()
+                  assert b.bridge_start(1, 2) == 0
+                  wait_state(2, hot[0])
+              finally:
+                  b.bridge_stop()
+          print('PASS: immediate listening, zero peers, port conflict/retry, appearance/loss/recovery, trusted ACL, local continuity, local-only, stop/restart')
+          PYTEST
           app=Payload/PocketRelay.app
           mkdir -p "$app"
           python3 - <<'PY'
@@ -345,7 +694,7 @@ jobs:
           root='Payload/PocketRelay.app/'
           p=dict(CFBundleName='PocketRelay',CFBundleDisplayName='Pocket Relay',CFBundleExecutable='PocketRelay',
            CFBundleIdentifier='local.pocketrelay.ios',CFBundleInfoDictionaryVersion='6.0',CFBundlePackageType='APPL',
-           CFBundleShortVersionString='0.2.0',CFBundleVersion='2',MinimumOSVersion='16.0',UIDeviceFamily=[1],
+           CFBundleShortVersionString='0.3.0',CFBundleVersion='3',MinimumOSVersion='16.0',UIDeviceFamily=[1],
            LSRequiresIPhoneOS=True,CFBundleSupportedPlatforms=['iPhoneOS'],UILaunchScreen={},UIBackgroundModes=['audio'],
            NSLocalNetworkUsageDescription='Подключение ноутбука через режим модема iPhone.')
           with open(root+'Info.plist','wb') as f: plistlib.dump(p,f)
@@ -353,7 +702,7 @@ jobs:
            w.setparams((1,2,16000,0,'NONE','NONE'))
            w.writeframes(bytes(320000))
           PY
-          echo 'int bridge_start(int); void bridge_stop(void); unsigned long long traffic(int); int active_count(void); int recent_host(int,char *);' > bridge.h
+          echo 'int bridge_start(int,int); void bridge_stop(void); int bridge_status(char *,int); unsigned long long traffic(int); int active_count(void); int recent_host(int,char *);' > bridge.h
           sdk=$(xcrun --sdk iphoneos --show-sdk-path)
           xcrun --sdk iphoneos clang -O2 -target arm64-apple-ios16.0 -isysroot "$sdk" -c proxy.c -o proxy.o
           xcrun --sdk iphoneos swiftc -swift-version 5 -parse-as-library -O -sdk "$sdk" -target arm64-apple-ios16.0 -import-objc-header bridge.h App.swift proxy.o -o "$app/PocketRelay"
@@ -364,7 +713,7 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: PocketRelay-unsigned
+          name: PocketRelay-0.3-unsigned
           path: PocketRelay.ipa
           if-no-files-found: error
           retention-days: 7
