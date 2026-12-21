@@ -35,6 +35,23 @@ jobs:
           static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
           static int listener=-1, clients[96], generation;
           static in_addr_t allowed;
+          static char recent[12][256];
+          static int total;
+          int recent_host(int i,char *out){
+           pthread_mutex_lock(&lock);
+           if(i>=0&&i<12)strcpy(out,recent[i]);
+           int n=total;
+           pthread_mutex_unlock(&lock);
+           return n;
+          }
+          #include <stdatomic.h>
+          static _Atomic unsigned long long bytes[2];
+          unsigned long long traffic(int index){return atomic_load(&bytes[index==1]);}
+          int active_count(void){
+           pthread_mutex_lock(&lock);int n=0;
+           if(listener>=0)for(int i=0;i<96;i++)n+=clients[i]>=0;
+           pthread_mutex_unlock(&lock);return n;
+          }
           static int sendall(int fd,const char *s,int n){
            while(n>0){ ssize_t r=send(fd,s,n,0); if(r<=0)return 0; s+=r;n-=r;} return 1;
           }
@@ -51,7 +68,7 @@ jobs:
            if(v>>24==0||v>>24==10||v>>24==127||v>>16==0xa9fe||v>>20==0xac1||v>>16==0xc0a8||v>>22==0x191||v>>24>=224)continue;
           #else
            if(v!=0x7f000001)continue;
-           port=""; ((struct sockaddr_in*)a->ai_addr)->sin_port=htons(18182);
+           ((struct sockaddr_in*)a->ai_addr)->sin_port=htons(18182);
           #endif
            fd=socket(AF_INET,SOCK_STREAM,0);if(fd<0)break;
            fcntl(fd,F_SETFL,O_NONBLOCK);
@@ -86,7 +103,9 @@ jobs:
            strcpy(host,name);
            s=dial(host,tunnel?"443":"80");if(s<0){reply(c,502);goto done;}
            timeoutfd(s);
-           pthread_mutex_lock(&lock);int valid=g==generation;pthread_mutex_unlock(&lock);if(!valid)goto done;
+           pthread_mutex_lock(&lock);int valid=g==generation;
+           if(valid){memmove(recent[1],recent[0],11*256);strcpy(recent[0],host);total++;}
+           pthread_mutex_unlock(&lock);if(!valid)goto done;
            if(tunnel){
            const char *ok="HTTP/1.1 200 Connection Established\r\n\r\n";if(!sendall(c,ok,strlen(ok)))goto done;
            }else{
@@ -98,6 +117,7 @@ jobs:
            for(int i=0;i<2;i++)if(pair[i].revents){
            ssize_t r=recv(pair[i].fd,buf,sizeof buf,0);
            if(r<=0||(!tunnel&&!i)||!sendall(pair[1-i].fd,buf,r))goto done;
+           atomic_fetch_add(&bytes[i],(unsigned long long)r);
            }}
            goto done;
            bad:reply(c,400);
@@ -143,7 +163,7 @@ jobs:
            int fd=socket(AF_INET,SOCK_STREAM,0),one=1;
            setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&one,sizeof one);
            if(fd<0||bind(fd,(struct sockaddr*)&a,sizeof a)||listen(fd,64)||fcntl(fd,F_SETFL,O_NONBLOCK)<0)goto fail;
-           listener=fd;pthread_t t;
+           total=0;memset(recent,0,sizeof recent);listener=fd;pthread_t t;
            if(pthread_create(&t,NULL,loop,(void*)(intptr_t)generation))goto fail;
            pthread_detach(t);pthread_mutex_unlock(&lock);return 0;
            fail:if(fd>=0)close(fd);listener=-1;pthread_mutex_unlock(&lock);return -1;
@@ -159,36 +179,48 @@ jobs:
           }
 
           struct Panel: View {
-              @State private var last = 2
-              @State private var background = true
+              @AppStorage("client") private var last = 2
+              @AppStorage("audio") private var background = true
               @State private var running = false
               @State private var player: AVAudioPlayer?
               @State private var note = ""
               @Environment(\.scenePhase) private var phase
-
+              @State private var stats = false
+              @State private var settings = false
+              @State private var help = false
+              @State private var up: UInt64 = 0
+              @State private var down: UInt64 = 0
+              let blue = Color(red: 0.62, green: 0.74, blue: 1)
+              let base = Color(red: 0.065, green: 0.072, blue: 0.09)
+              let slate = Color(red: 0.13, green: 0.15, blue: 0.19)
               var body: some View {
-                  NavigationView {
-                      Form {
-                          Section(header: Text("Режим модема iPhone")) {
-                              Label(running ? "Прокси запущен" : "Остановлен", systemImage: running ? "checkmark.circle.fill" : "pause.circle")
-                                  .foregroundColor(running ? .green : .secondary)
-                              Text("172.20.10.1:8181").font(.title2.monospaced()).textSelection(.enabled)
-                              Text("В Windows укажи этот адрес и порт в настройках ручного HTTP-прокси.")
+                  VStack(spacing: 0) {
+                      HStack(spacing: 13) {
+                          Image(systemName: "link").font(.title2).frame(width: 46,height: 46)
+                              .background(slate.gradient,in: RoundedRectangle(cornerRadius: 13))
+                          VStack(alignment: .leading,spacing: 4) {
+                              Text("Pocket Relay").font(.title2.weight(.black))
+                              Text("HTTP Proxy").font(.subheadline).foregroundColor(.secondary)
                           }
-                          Section(header: Text("Доступ только для ноутбука")) {
-                              Stepper("172.20.10.\(last)", value: $last, in: 2...14)
-                              Text("Введи последнюю цифру или число из IPv4 ноутбука. В Windows его покажет ipconfig.").font(.footnote)
-                              Toggle("Фоновое аудио", isOn: $background)
-                              Text("Пока прокси включён, проигрывается тишина. Это расходует заряд. iOS может прервать работу.").font(.footnote)
-                          }.disabled(running)
-                          Section {
-                              Button(running ? "Остановить" : "Запустить") {
-                                  if running { stop() } else { start() }
-                              }.foregroundColor(running ? .red : .blue)
-                              if !note.isEmpty { Text(note).font(.footnote) }
-                          }
-                      }.navigationTitle("Pocket Relay")
-                  }.navigationViewStyle(.stack)
+                          Spacer()
+                          Button { help = true } label: { Image(systemName:"questionmark.circle").font(.title2).frame(width:44,height:44) }
+                      }.padding(.horizontal,22).padding(.vertical,14)
+                      ScrollView {
+                          if stats { history } else { power }
+                      }
+                      HStack(spacing:0) {
+                          tab(false,"Прокси","power")
+                          tab(true,"Трафик","chart.bar.fill")
+                      }.background(base.opacity(0.85)).overlay(Divider(),alignment:.top)
+                  }
+                  .background(RadialGradient(colors:[slate,base],center:UnitPoint(x:0.5,y:0.24),startRadius:0,endRadius:480).ignoresSafeArea())
+                  .preferredColorScheme(.dark).tint(blue)
+                  .alert("Подключение Windows",isPresented:$help) {
+                      Button("Понятно") {}
+                  } message: {
+                      Text("Подключи ноут к режиму модема. В ipconfig найди IPv4 ноутбука и выбери его в настройках ниже. Включи прокси здесь. В Windows укажи ручной прокси 172.20.10.1, порт 8181. После отключения верни прежние настройки. Используй только свою точку доступа.")
+                  }
+                  .sheet(isPresented:$settings) { options }
                   .onChange(of: phase) { value in
                       if value == .active && running && background && player?.isPlaying != true { play() }
                   }
@@ -196,6 +228,83 @@ jobs:
                       if running && background, let raw = event.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                          raw == AVAudioSession.InterruptionType.ended.rawValue { play() }
                   }
+              }
+              func tab(_ selected:Bool,_ title:String,_ icon:String) -> some View {
+                  Button { stats=selected } label: {
+                      VStack(spacing:5) {
+                          Capsule().fill(stats==selected ? blue : Color.clear).frame(width:26,height:2)
+                          Image(systemName:icon).font(.title3).padding(.top,7)
+                          Text(title).font(.caption.bold())
+                      }.frame(maxWidth:.infinity).padding(.bottom,5).contentShape(Rectangle())
+                  }.foregroundColor(stats==selected ? blue : .gray)
+              }
+              var power: some View {
+                  VStack(spacing:22) {
+                      Button { if running { stop() } else { start() } } label: {
+                          ZStack {
+                              Circle().stroke(running ? blue.opacity(0.33) : Color.white.opacity(0.08))
+                              Circle().fill(LinearGradient(colors:[slate,base],startPoint:.topLeading,endPoint:.bottomTrailing))
+                                  .overlay(Circle().stroke(LinearGradient(colors:[running ? blue : .gray,slate],startPoint:.topLeading,endPoint:.bottomTrailing),lineWidth:4))
+                                  .frame(width:148,height:148).shadow(color:running ? blue.opacity(0.25) : .black.opacity(0.15),radius:20)
+                              Image(systemName:"power").font(.system(size:50,weight:.light)).foregroundColor(running ? blue : .white.opacity(0.8))
+                          }.frame(width:204,height:204)
+                      }.buttonStyle(.plain).accessibilityLabel(running ? "Остановить" : "Запустить").padding(.top,46)
+                      HStack {
+                          Circle().fill(running ? Color.mint : .gray).frame(width:8,height:8)
+                          Text(running ? "Прокси включён" : "Прокси выключен").font(.title3.bold())
+                      }
+                      Button { settings=true } label: {
+                          HStack {
+                              Text("Модем").foregroundColor(.white)
+                              Spacer()
+                              Text("172.20.10.1:8181").monospacedDigit()
+                              Image(systemName:"chevron.down").font(.caption.bold())
+                          }.font(.subheadline.bold()).padding(16).background(base.opacity(0.38),in:RoundedRectangle(cornerRadius:16))
+                              .overlay(RoundedRectangle(cornerRadius:16).stroke(Color.white.opacity(0.12)))
+                      }
+                      Button("Ноутбук  ·  172.20.10.\(last)") { settings=true }.font(.subheadline)
+                      if !note.isEmpty { Text(note).font(.footnote).foregroundColor(.secondary) }
+                  }.padding(.horizontal,24)
+              }
+              var options: some View {
+                  VStack(alignment:.leading,spacing:20) {
+                      HStack { Text("Подключение").font(.title2.bold()); Spacer(); Button("Готово"){settings=false} }
+                      Label("Режим модема   172.20.10.1",systemImage:"personalhotspot").foregroundColor(blue)
+                      Stepper("Ноутбук  172.20.10.\(last)",value:$last,in:2...14).disabled(running)
+                      Toggle("Фоновое аудио",isOn:$background).disabled(running)
+                      Text(running ? "Для изменения настроек останови прокси." : "Проверь IPv4 ноутбука через ipconfig. Фоновое аудио воспроизводит тишину и расходует заряд. iOS может прервать работу.").font(.footnote).foregroundColor(.secondary)
+                  }.padding(24).presentationDetents([.medium,.large]).presentationDragIndicator(.visible)
+              }
+              func metric(_ title:String,_ value:UInt64) -> some View {
+                  VStack(alignment:.leading,spacing:8) {
+                      Text(title).font(.subheadline).foregroundColor(.secondary)
+                      Text(ByteCountFormatter.string(fromByteCount:Int64(value),countStyle:.decimal)).font(.title3.bold().monospacedDigit()).lineLimit(1).minimumScaleFactor(0.65)
+                  }.frame(maxWidth:.infinity,alignment:.leading)
+              }
+              var history: some View {
+                  TimelineView(.periodic(from:.now,by:1)) { _ in
+                      let hosts = recentList()
+                      VStack(alignment:.leading,spacing:22) {
+                          Text("Трафик").font(.largeTitle.bold())
+                          VStack(alignment:.leading,spacing:18) {
+                              Text("За сеанс").font(.subheadline.bold()).foregroundColor(.secondary)
+                              HStack { metric("↗ Отдано",traffic(0) &- up); Divider(); metric("↙ Получено",traffic(1) &- down) }
+                          }.padding(18).background(base.opacity(0.45),in:RoundedRectangle(cornerRadius:15)).overlay(RoundedRectangle(cornerRadius:15).stroke(Color.white.opacity(0.12)))
+                          HStack { Text("Подключения").font(.headline);Spacer();Text("Активно: \(active_count())").foregroundColor(.secondary).font(.footnote) }
+                          if hosts.isEmpty { Text("Здесь появятся последние подключения ноутбука.").foregroundColor(.secondary) }
+                          ForEach(hosts.indices,id: \.self) { i in Text(hosts[i]).font(.subheadline.monospaced()).lineLimit(1).truncationMode(.middle) }
+                      }.padding(22)
+                  }
+              }
+              func recentList() -> [String] {
+                  var result=[String]()
+                  for i in 0..<12 {
+                      var bytes=[CChar](repeating:0,count:256)
+                      _ = recent_host(Int32(i),&bytes)
+                      if bytes[0]==0 { break }
+                      result.append(String(cString:bytes))
+                  }
+                  return result
               }
               func play() {
                   do {
@@ -213,6 +322,7 @@ jobs:
                       note = "Не удалось открыть 172.20.10.1:8181. Подключи ноут к режиму модема и проверь порт."
                       return
                   }
+                  up=traffic(0); down=traffic(1)
                   running = true
                   note = ""
                   if background { play() }
@@ -235,7 +345,7 @@ jobs:
           root='Payload/PocketRelay.app/'
           p=dict(CFBundleName='PocketRelay',CFBundleDisplayName='Pocket Relay',CFBundleExecutable='PocketRelay',
            CFBundleIdentifier='local.pocketrelay.ios',CFBundleInfoDictionaryVersion='6.0',CFBundlePackageType='APPL',
-           CFBundleShortVersionString='0.1.0',CFBundleVersion='1',MinimumOSVersion='16.0',UIDeviceFamily=[1],
+           CFBundleShortVersionString='0.2.0',CFBundleVersion='2',MinimumOSVersion='16.0',UIDeviceFamily=[1],
            LSRequiresIPhoneOS=True,CFBundleSupportedPlatforms=['iPhoneOS'],UILaunchScreen={},UIBackgroundModes=['audio'],
            NSLocalNetworkUsageDescription='Подключение ноутбука через режим модема iPhone.')
           with open(root+'Info.plist','wb') as f: plistlib.dump(p,f)
@@ -243,7 +353,7 @@ jobs:
            w.setparams((1,2,16000,0,'NONE','NONE'))
            w.writeframes(bytes(320000))
           PY
-          echo 'int bridge_start(int); void bridge_stop(void);' > bridge.h
+          echo 'int bridge_start(int); void bridge_stop(void); unsigned long long traffic(int); int active_count(void); int recent_host(int,char *);' > bridge.h
           sdk=$(xcrun --sdk iphoneos --show-sdk-path)
           xcrun --sdk iphoneos clang -O2 -target arm64-apple-ios16.0 -isysroot "$sdk" -c proxy.c -o proxy.o
           xcrun --sdk iphoneos swiftc -swift-version 5 -parse-as-library -O -sdk "$sdk" -target arm64-apple-ios16.0 -import-objc-header bridge.h App.swift proxy.o -o "$app/PocketRelay"
