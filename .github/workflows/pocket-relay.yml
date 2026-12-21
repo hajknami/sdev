@@ -1,0 +1,260 @@
+name: Pocket Relay iOS
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/pocket-relay.yml']
+permissions: {}
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 8
+    steps:
+      - name: Build unsigned iPhone app
+        shell: bash
+        run: |
+          cat > proxy.c <<'SOURCE'
+          #include <arpa/inet.h>
+          #include <netdb.h>
+          #include <unistd.h>
+          #include <stdio.h>
+          #include <string.h>
+          #include <poll.h>
+          #include <fcntl.h>
+          #include <errno.h>
+          #include <pthread.h>
+          #include <stdint.h>
+          #include <signal.h>
+          #ifndef TEST
+          #define HOST "172.20.10.1"
+          #define PORT 8181
+          #else
+          #define HOST "127.0.0.1"
+          #define PORT 18181
+          #endif
+          static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
+          static int listener=-1, clients[96], generation;
+          static in_addr_t allowed;
+          static int sendall(int fd,const char *s,int n){
+           while(n>0){ ssize_t r=send(fd,s,n,0); if(r<=0)return 0; s+=r;n-=r;} return 1;
+          }
+          static void reply(int fd,int status){
+           char msg[160];int n=snprintf(msg,sizeof msg,"HTTP/1.1 %d Proxy error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",status);sendall(fd,msg,n);
+          }
+          static int dial(char *host,char *port){
+           struct addrinfo hints={0},*list; hints.ai_family=AF_INET; hints.ai_socktype=SOCK_STREAM;
+           if(getaddrinfo(host,port,&hints,&list))return -1;
+           int fd=-1;
+           for(struct addrinfo *a=list;a;a=a->ai_next){
+           uint32_t v=ntohl(((struct sockaddr_in*)a->ai_addr)->sin_addr.s_addr);
+          #ifndef TEST
+           if(v>>24==0||v>>24==10||v>>24==127||v>>16==0xa9fe||v>>20==0xac1||v>>16==0xc0a8||v>>22==0x191||v>>24>=224)continue;
+          #else
+           if(v!=0x7f000001)continue;
+           port=""; ((struct sockaddr_in*)a->ai_addr)->sin_port=htons(18182);
+          #endif
+           fd=socket(AF_INET,SOCK_STREAM,0);if(fd<0)break;
+           fcntl(fd,F_SETFL,O_NONBLOCK);
+           int ok=connect(fd,a->ai_addr,a->ai_addrlen)==0;
+           if(!ok&&errno==EINPROGRESS){struct pollfd p={fd,POLLOUT,0};int e=1;socklen_t n=sizeof e;
+           ok=poll(&p,1,7000)>0&&getsockopt(fd,SOL_SOCKET,SO_ERROR,&e,&n)==0&&!e;}
+           if(ok){fcntl(fd,F_SETFL,0);break;}close(fd);fd=-1;
+           }
+           freeaddrinfo(list);return fd;
+          }
+          static void timeoutfd(int fd){
+           struct timeval t={15,0};setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&t,sizeof t);setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&t,sizeof t);
+          }
+          static void *serve(void *arg){
+           int slot=(int)(intptr_t)arg;
+           pthread_mutex_lock(&lock);int c=clients[slot],g=generation;pthread_mutex_unlock(&lock);
+           int s=-1; char h[16385],host[256],target[8193],method[16],ver[16],buf[16384];int n=0;
+           timeoutfd(c);
+           while(n<16384){if(recv(c,h+n,1,0)!=1||!h[n])goto done;n++;if(n>=4&&!memcmp(h+n-4,"\r\n\r\n",4))break;}
+           h[n]=0;
+           if(n==16384||sscanf(h,"%15s %8192s %15s",method,target,ver)!=3||strncmp(ver,"HTTP/1.",7))goto bad;
+           int tunnel=!strcmp(method,"CONNECT");
+           char *path=NULL;
+           if(tunnel){char *colon=strrchr(target,':');if(!colon||strcmp(colon,":443"))goto bad;*colon=0;}
+           else{
+           if((strcmp(method,"GET")&&strcmp(method,"HEAD"))||strncmp(target,"http://",7))goto bad;
+           path=strchr(target+7,'/'); if(path)*path++=0;
+           char *colon=strchr(target+7,':');if(colon){if(strcmp(colon,":80"))goto bad;*colon=0;}
+           }
+           char *name=tunnel?target:target+7;
+           if(!*name||strlen(name)>253||name[strspn(name,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-.")])goto bad;
+           strcpy(host,name);
+           s=dial(host,tunnel?"443":"80");if(s<0){reply(c,502);goto done;}
+           timeoutfd(s);
+           pthread_mutex_lock(&lock);int valid=g==generation;pthread_mutex_unlock(&lock);if(!valid)goto done;
+           if(tunnel){
+           const char *ok="HTTP/1.1 200 Connection Established\r\n\r\n";if(!sendall(c,ok,strlen(ok)))goto done;
+           }else{
+           int len=snprintf(buf,sizeof buf,"%s /%s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n",method,path?path:"",host);
+           if(!sendall(s,buf,len))goto done;
+           }
+           struct pollfd pair[2]={{c,POLLIN,0},{s,POLLIN,0}};
+           while(poll(pair,2,180000)>0){
+           for(int i=0;i<2;i++)if(pair[i].revents){
+           ssize_t r=recv(pair[i].fd,buf,sizeof buf,0);
+           if(r<=0||(!tunnel&&!i)||!sendall(pair[1-i].fd,buf,r))goto done;
+           }}
+           goto done;
+           bad:reply(c,400);
+           done:if(s>=0)close(s);
+           pthread_mutex_lock(&lock);clients[slot]=-1;close(c);pthread_mutex_unlock(&lock);return NULL;
+          }
+          static void *loop(void *arg){
+           int g=(int)(intptr_t)arg;
+           for(;;){
+           pthread_mutex_lock(&lock);
+           if(g!=generation){pthread_mutex_unlock(&lock);break;}
+           struct sockaddr_in peer={0};socklen_t n=sizeof peer;
+           int c=accept(listener,(struct sockaddr*)&peer,&n);
+           if(c>=0){
+           int i=0;while(i<96&&clients[i]>=0)i++;
+           if(i==96||peer.sin_addr.s_addr!=allowed)close(c);
+           else{fcntl(c,F_SETFL,0);clients[i]=c;pthread_t t;
+           if(pthread_create(&t,NULL,serve,(void*)(intptr_t)i)){clients[i]=-1;close(c);}else pthread_detach(t);}
+           }
+           pthread_mutex_unlock(&lock);if(c<0)usleep(30000);
+           }return NULL;
+          }
+          void bridge_stop(void){
+           pthread_mutex_lock(&lock);
+           if(listener>=0){generation++;close(listener);listener=-1;
+           for(int i=0;i<96;i++)if(clients[i]>=0)shutdown(clients[i],SHUT_RDWR);}
+           pthread_mutex_unlock(&lock);
+          }
+          int bridge_start(int last){
+           if(last<2||last>14)return -1;
+           bridge_stop();signal(SIGPIPE,SIG_IGN);
+           pthread_mutex_lock(&lock);
+           if(!generation)memset(clients,0xff,sizeof clients);
+           generation++;
+           allowed=htonl(ntohl(inet_addr(HOST))+last-1);
+          #ifdef TEST
+           allowed=inet_addr(HOST);
+          #endif
+           struct sockaddr_in a={0};a.sin_family=AF_INET;a.sin_port=htons(PORT);a.sin_addr.s_addr=inet_addr(HOST);
+          #ifdef __APPLE__
+           a.sin_len=sizeof a;
+          #endif
+           int fd=socket(AF_INET,SOCK_STREAM,0),one=1;
+           setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&one,sizeof one);
+           if(fd<0||bind(fd,(struct sockaddr*)&a,sizeof a)||listen(fd,64)||fcntl(fd,F_SETFL,O_NONBLOCK)<0)goto fail;
+           listener=fd;pthread_t t;
+           if(pthread_create(&t,NULL,loop,(void*)(intptr_t)generation))goto fail;
+           pthread_detach(t);pthread_mutex_unlock(&lock);return 0;
+           fail:if(fd>=0)close(fd);listener=-1;pthread_mutex_unlock(&lock);return -1;
+          }
+          SOURCE
+          cat > App.swift <<'SOURCE'
+          import SwiftUI
+          import AVFoundation
+
+          @main
+          struct PocketRelay: App {
+              var body: some Scene { WindowGroup { Panel() } }
+          }
+
+          struct Panel: View {
+              @State private var last = 2
+              @State private var background = true
+              @State private var running = false
+              @State private var player: AVAudioPlayer?
+              @State private var note = ""
+              @Environment(\.scenePhase) private var phase
+
+              var body: some View {
+                  NavigationView {
+                      Form {
+                          Section(header: Text("Режим модема iPhone")) {
+                              Label(running ? "Прокси запущен" : "Остановлен", systemImage: running ? "checkmark.circle.fill" : "pause.circle")
+                                  .foregroundColor(running ? .green : .secondary)
+                              Text("172.20.10.1:8181").font(.title2.monospaced()).textSelection(.enabled)
+                              Text("В Windows укажи этот адрес и порт в настройках ручного HTTP-прокси.")
+                          }
+                          Section(header: Text("Доступ только для ноутбука")) {
+                              Stepper("172.20.10.\(last)", value: $last, in: 2...14)
+                              Text("Введи последнюю цифру или число из IPv4 ноутбука. В Windows его покажет ipconfig.").font(.footnote)
+                              Toggle("Фоновое аудио", isOn: $background)
+                              Text("Пока прокси включён, проигрывается тишина. Это расходует заряд. iOS может прервать работу.").font(.footnote)
+                          }.disabled(running)
+                          Section {
+                              Button(running ? "Остановить" : "Запустить") {
+                                  if running { stop() } else { start() }
+                              }.foregroundColor(running ? .red : .blue)
+                              if !note.isEmpty { Text(note).font(.footnote) }
+                          }
+                      }.navigationTitle("Pocket Relay")
+                  }.navigationViewStyle(.stack)
+                  .onChange(of: phase) { value in
+                      if value == .active && running && background && player?.isPlaying != true { play() }
+                  }
+                  .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { event in
+                      if running && background, let raw = event.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                         raw == AVAudioSession.InterruptionType.ended.rawValue { play() }
+                  }
+              }
+              func play() {
+                  do {
+                      let session = AVAudioSession.sharedInstance()
+                      try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+                      try session.setActive(true)
+                      let audio = try AVAudioPlayer(contentsOf: Bundle.main.bundleURL.appendingPathComponent("quiet.wav"))
+                      audio.numberOfLoops = -1
+                      player = audio
+                      note = audio.play() ? "Фоновое аудио включено" : "Аудио не запустилось"
+                  } catch { note = error.localizedDescription }
+              }
+              func start() {
+                  guard bridge_start(Int32(last)) == 0 else {
+                      note = "Не удалось открыть 172.20.10.1:8181. Подключи ноут к режиму модема и проверь порт."
+                      return
+                  }
+                  running = true
+                  note = ""
+                  if background { play() }
+              }
+              func stop() {
+                  bridge_stop()
+                  running = false
+                  player?.stop()
+                  player = nil
+                  if background { try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation) }
+                  note = ""
+              }
+          }
+          SOURCE
+          set -eu
+          app=Payload/PocketRelay.app
+          mkdir -p "$app"
+          python3 - <<'PY'
+          import plistlib,wave
+          root='Payload/PocketRelay.app/'
+          p=dict(CFBundleName='PocketRelay',CFBundleDisplayName='Pocket Relay',CFBundleExecutable='PocketRelay',
+           CFBundleIdentifier='local.pocketrelay.ios',CFBundleInfoDictionaryVersion='6.0',CFBundlePackageType='APPL',
+           CFBundleShortVersionString='0.1.0',CFBundleVersion='1',MinimumOSVersion='16.0',UIDeviceFamily=[1],
+           LSRequiresIPhoneOS=True,CFBundleSupportedPlatforms=['iPhoneOS'],UILaunchScreen={},UIBackgroundModes=['audio'],
+           NSLocalNetworkUsageDescription='Подключение ноутбука через режим модема iPhone.')
+          with open(root+'Info.plist','wb') as f: plistlib.dump(p,f)
+          with wave.open(root+'quiet.wav','wb') as w:
+           w.setparams((1,2,16000,0,'NONE','NONE'))
+           w.writeframes(bytes(320000))
+          PY
+          echo 'int bridge_start(int); void bridge_stop(void);' > bridge.h
+          sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang -O2 -target arm64-apple-ios16.0 -isysroot "$sdk" -c proxy.c -o proxy.o
+          xcrun --sdk iphoneos swiftc -swift-version 5 -parse-as-library -O -sdk "$sdk" -target arm64-apple-ios16.0 -import-objc-header bridge.h App.swift proxy.o -o "$app/PocketRelay"
+          plutil -lint "$app/Info.plist"
+          test -x "$app/PocketRelay"
+          zip -qr PocketRelay.ipa Payload
+          unzip -t PocketRelay.ipa
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: PocketRelay-unsigned
+          path: PocketRelay.ipa
+          if-no-files-found: error
+          retention-days: 7
