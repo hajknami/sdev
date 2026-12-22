@@ -1,0 +1,25 @@
+name: Assemble Idle Cave Miner download
+on:
+  push:
+    branches: [idle-cave-1.11.5-nospend]
+permissions:
+  contents: write
+jobs:
+  assemble:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify and publish the IPA on this branch
+        run: |
+          set -eu
+          file=IdleCaveMiner-1.11.5-NoSpend.ipa
+          if test -f "$file"; then exit 0; fi
+          cat parts/part{00..12} > "$file"
+          echo "9b1a4961c630712117a2011d08fcdbcffce90e91b5c3172f118da60d415c3a66  $file" | sha256sum -c -
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$file"
+          git rm parts/part{00..12}
+          git commit -m 'Publish verified Idle Cave Miner IPA'
+          git push origin HEAD:refs/heads/idle-cave-1.11.5-nospend
