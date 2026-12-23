@@ -1,0 +1,80 @@
+name: Publish Slime Rancher 1.0.5 Clean
+on:
+  push:
+    branches: [slime-clean-105]
+    paths: ['.github/workflows/slime-clean.yml']
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Fetch and verify the original release
+        run: |
+          curl -fsSL --retry 2 -o original.ipa 'https://github.com/hajknami/sdev/releases/download/ipa/Slime.Rancher.-.sidelix.vip_1.0.5_1797968348.ipa'
+          echo 'efbb9046e9ce962c8e16d19e004fd851c7505cd53d0417e289a2779fc927b36b  original.ipa' | sha256sum -c -
+      - name: Repack and verify all 89 files against the local copy
+        shell: python
+        run: |
+          import zipfile,struct,plistlib,hashlib
+          z=zipfile.ZipFile('original.ipa')
+          root='Payload/SlimeRancher.app/'
+          import os,copy,shutil
+          out='SlimeRancher-1.0.5-Clean.ipa'
+          targets=['SlimeRancher','Frameworks/UnityFramework.framework/UnityFramework','Frameworks/HelpshiftX.framework/HelpshiftX']
+          drop=['Frameworks/'+n+'.framework/' for n in ('CoreBridgeServices','CoreGraphicsSupport','UIKitCoreServices')]
+          names=[b'UIKitCoreServices',b'CoreGraphicsSupport',b'CoreBridgeServices',b'libobjcpatch.dylib']
+          def clean(a,expected):
+           d=bytearray(a); n,size=struct.unpack_from('<II',d,16);p=32;keep=[];removed=[]
+           for _ in range(n):
+            c,k=struct.unpack_from('<II',d,p)
+            cmd=d[p:p+k];p+=k
+            if c in [12,0x80000018] and cmd[24:].split(b'\0')[0].split(b'/')[-1] in names:
+             removed.append(cmd[24:].strip(b'\0'));continue
+            keep.append(cmd)
+           print(removed,flush=True)
+           assert p==32+size and len(removed)==expected
+           new=b''.join(keep)
+           d[32:p]=new.ljust(size,b'\0')
+           struct.pack_into('<II',d,16,len(keep),len(new))
+           for name in names:
+            path=b'@rpath/'+name+b'.framework/'+name
+            if d[p:p+100].find(path)!=-1:
+             j=d.index(path,p);d[j:j+len(path)]=bytes(len(path))
+           assert all(x not in d for x in names)
+           assert d[16384:]==a[16384:]
+           return d
+          with zipfile.ZipFile(out,'w',allowZip64=True,compression=zipfile.ZIP_DEFLATED,compresslevel=5) as w:
+           for f in z.infolist():
+            key=f.filename.removeprefix(root)
+            if key.startswith(tuple(drop)) or key=='libobjcpatch.dylib' or '_CodeSignature/' in key:continue
+            info=copy.copy(f)
+            if key in targets:
+             w.writestr(info,clean(z.read(f),4 if key==targets[0] else 1))
+            elif key=='Info.plist':
+             pl=plistlib.loads(z.read(f))
+             for k in ['SidelixAppID','SidelixIconFramed']:pl.pop(k,None)
+             w.writestr(info,plistlib.dumps(pl,fmt=plistlib.FMT_BINARY))
+            else:
+             with z.open(f) as src,w.open(info,'w') as dst:shutil.copyfileobj(src,dst,1024*1024)
+          with zipfile.ZipFile(out) as w:
+           assert w.testzip()==None
+           for f in w.infolist():
+            if f.filename.removeprefix(root) not in targets+['Info.plist']: assert z.getinfo(f.filename).CRC==f.CRC
+           print(len(w.infolist()),os.stat(out).st_size)
+           h=hashlib.sha256()
+           for f in w.infolist():
+            h.update(f.filename.encode()+b'\0'+hashlib.sha256(w.read(f)).digest())
+           assert h.hexdigest()=='3775b936a828bc13e55ce521392378fbc92f06fac497bee64a949be231bbe177'
+      - name: Publish and check download
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: hajknami/sdev
+        run: |
+          file=SlimeRancher-1.0.5-Clean.ipa
+          hash=$(sha256sum "$file" | cut -d' ' -f1)
+          echo "$hash"
+          gh release create slime-1.0.5-clean "$file" --target "$GITHUB_SHA" --latest=false --title 'Slime Rancher 1.0.5 Clean' --notes "Unofficial IPA. Requires signing. Untested on device. SHA-256 $hash"
+          gh release download slime-1.0.5-clean -p "$file" -D verify
+          echo "$hash  verify/$file" | sha256sum -c -
