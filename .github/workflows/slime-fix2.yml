@@ -1,0 +1,91 @@
+name: Publish Slime Rancher Fix2
+on:
+  push:
+    branches: [slime-clean-105]
+    paths: ['.github/workflows/slime-fix2.yml']
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Verify source releases
+        run: |
+          base=https://github.com/hajknami/sdev/releases/download
+          curl -fsSL --retry 2 -o original.ipa "$base/ipa/Slime.Rancher.-.sidelix.vip_1.0.5_1797968348.ipa"
+          curl -fsSL --retry 2 -O "$base/slime-1.0.5-clean/SlimeRancher-1.0.5-Clean.ipa"
+          echo 'efbb9046e9ce962c8e16d19e004fd851c7505cd53d0417e289a2779fc927b36b  original.ipa' | sha256sum -c -
+          echo '9085bc8a2d2c3287bcfcf86ed6843db4e1eb01c3221dfa7d6f9ad3b0b4ff9761  SlimeRancher-1.0.5-Clean.ipa' | sha256sum -c -
+      - name: Reproduce Fix2
+        shell: python
+        run: |
+          import struct,zipfile
+          z=zipfile.ZipFile('original.ipa')
+          root='Payload/SlimeRancher.app/'
+          files={f:z.read(f) for f in z.namelist() if f.endswith(('.dylib','/SlimeRancher')) or ('.framework/' in f and f.split('/')[-1]==f.split('/')[-2].split('.')[0])}
+          import copy,shutil,os
+          clean=zipfile.ZipFile('SlimeRancher-1.0.5-Clean.ipa')
+          out='SlimeRancher-1.0.5-Fix2.ipa'
+          exe=root+'SlimeRancher'
+          lib=root+'libobjcpatch.dylib'
+          def parsed(a):
+           n,k=struct.unpack_from('<II',a,16);p=32;cmds=[]
+           for _ in range(n):
+            c,l=struct.unpack_from('<II',a,p)
+            cmds.append(a[p:p+l]);p+=l
+           assert p==32+k
+           return cmds
+          def rebuild():
+           a=files[exe];d=bytearray(clean.read(exe));orig=parsed(a);prev=parsed(d)
+           assert prev==orig[:32]+orig[36:]
+           assert orig[32][24:].rstrip(b'\0')==b'@executable_path/libobjcpatch.dylib'
+           wanted=orig[:33]+orig[36:]
+           buf=b''.join(wanted)
+           struct.pack_into('<II',d,16,len(wanted),len(buf))
+           d[32:32+len(buf)]=buf
+           assert parsed(d)==wanted and d[16384:]==a[16384:]
+           return d
+          def popup():
+           d=bytearray(files[lib])
+           def rel(i):return i+struct.unpack_from('<i',d,i)[0]
+           ref=rel(0xa480);s=struct.unpack_from('<I',d,ref)[0]
+           assert d[s:d.index(0,s)]==b'shouldShowMasterPopupAndMarkSeen'
+           impl=rel(0xa488)
+           assert impl==0x5dfc and d[impl:impl+8]==bytes.fromhex('f44fbea9fd7b01a9')
+           d[impl:impl+8]=bytes.fromhex('00008052c0035fd6')
+           return d
+          changed={exe:rebuild(),lib:popup()}
+          with zipfile.ZipFile(out,'w',compression=zipfile.ZIP_DEFLATED) as w:
+           for f in z.infolist():
+            name=f.filename
+            if '_CodeSignature/' in name:continue
+            info=copy.copy(f)
+            if name in changed:w.writestr(info,changed[name]);continue
+            src=clean if name in clean.NameToInfo else z
+            with src.open(name) as a,w.open(info,'w') as dst:shutil.copyfileobj(a,dst,1024*1024)
+          with zipfile.ZipFile(out) as w:
+           assert w.testzip()==None
+           assert all(n in w.NameToInfo for n in files)
+           assert w.read(exe)==changed[exe] and w.read(lib)==changed[lib]
+           for n in files:
+            if n not in changed and not n.endswith(('/UnityFramework','/HelpshiftX')):assert w.getinfo(n).CRC==z.getinfo(n).CRC
+           for n in [exe]+[n for n in files if n.endswith(('/UnityFramework','/HelpshiftX'))]:
+            for cmd in parsed(w.read(n)):
+             if struct.unpack_from('<I',cmd)[0] in [12,0x80000018]:
+              path=cmd[24:].split(b'\0')[0].decode()
+              if path.startswith('@'):
+               dest=path.replace('@executable_path/',root).replace('@rpath/',root+'Frameworks/')
+               assert dest in w.NameToInfo,path
+           print(len(w.infolist()),os.stat(out).st_size)
+      - name: Verify and publish Fix2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: hajknami/sdev
+        run: |
+          file=SlimeRancher-1.0.5-Fix2.ipa
+          hash=fc5b9501c4e9e8adabf94c5aab41e494ba0a257b9a516abe4f8c1271392de163
+          echo "$hash  $file" | sha256sum -c -
+          gh release create slime-1.0.5-fix2 "$file" --target "$GITHUB_SHA" --latest=false --title 'Slime Rancher 1.0.5 Fix2' --notes "Unofficial IPA. Requires signing. Untested on device. SHA-256 $hash"
+          gh release download slime-1.0.5-fix2 -p "$file" -D verify
+          echo "$hash  verify/$file" | sha256sum -c -
