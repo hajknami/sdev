@@ -1,0 +1,75 @@
+name: Basalt Desktop Ampere (Windows x64)
+on:
+  push:
+    branches: [basalt-desktop-ampere]
+    paths:
+      - '.github/workflows/build-basalt-desktop-ampere.yml'
+      - 'basalt-desktop-ampere/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      AWS_LC_SYS_PREBUILT_NASM: '1'
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Validate PowerShell and clone the pinned upstream source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bundle = Join-Path $env:GITHUB_WORKSPACE 'basalt-desktop-ampere'
+          $patch = Join-Path $bundle 'ampere-manager.patch'
+          $text = [IO.File]::ReadAllText($patch).Replace("`r`n","`n")
+          [IO.File]::WriteAllText($patch,$text,[Text.UTF8Encoding]::new($false))
+          $tokens=$null; $errors=$null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path $bundle 'Start-Basalt-Desktop-Ampere.ps1'),[ref]$tokens,[ref]$errors)
+          if ($errors.Count) { $errors | Format-List; throw 'PowerShell syntax check failed' }
+          git -c core.autocrlf=false clone --depth 1 --branch v0.1.2 https://github.com/jesdga95/basalt-desktop.git upstream
+          if ($LASTEXITCODE) { throw 'Clone failed' }
+          $commit = (git -C upstream rev-parse HEAD).Trim()
+          if ($commit -ne 'a1b2a130069a61c42b9f7fa9da4bca769878e4a1') { throw 'Upstream tag moved' }
+          git -C upstream apply --check $patch
+          if ($LASTEXITCODE) { throw 'Patch check failed' }
+          git -C upstream apply $patch
+          if ($LASTEXITCODE) { throw 'Patch apply failed' }
+      - name: Rust toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustup target add --toolchain stable x86_64-pc-windows-msvc
+      - name: Compile and run Ampere port tests
+        working-directory: upstream
+        shell: pwsh
+        run: |
+          cargo +stable test --release --locked -p basalt-manager --features ampere --target x86_64-pc-windows-msvc ampere_port_
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Build patched Manager and package
+        shell: pwsh
+        run: |
+          Push-Location upstream
+          try {
+            cargo +stable build --release --locked -p basalt-manager --features ampere --target x86_64-pc-windows-msvc
+            if ($LASTEXITCODE) { throw 'Build failed' }
+          } finally { Pop-Location }
+          $bundle = Join-Path $env:GITHUB_WORKSPACE 'basalt-desktop-ampere'
+          $exe = Join-Path $bundle 'basalt-manager-ampere.exe'
+          Copy-Item 'upstream/target/x86_64-pc-windows-msvc/release/basalt-manager.exe' $exe
+          & $exe --version
+          if ($LASTEXITCODE) { throw 'Manager executable failed smoke test' }
+          $patch = Join-Path $bundle 'ampere-manager.patch'
+          $build = 'a1b2a130069a61c42b9f7fa9da4bca769878e4a1 ' + (Get-FileHash $patch -Algorithm SHA256).Hash
+          [IO.File]::WriteAllText((Join-Path $bundle 'manager-build.txt'),$build,[Text.UTF8Encoding]::new($false))
+          [IO.File]::WriteAllText((Join-Path $bundle 'manager-sha256.txt'),(Get-FileHash $exe -Algorithm SHA256).Hash,[Text.UTF8Encoding]::new($false))
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f3646cd9
+        with:
+          name: Basalt-Desktop-Ampere-Windows-x64
+          path: basalt-desktop-ampere/
+          if-no-files-found: error
+          retention-days: 30
