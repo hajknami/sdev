@@ -1,0 +1,172 @@
+name: Basalt Desktop Ampere Native Claude Chat (Windows x64)
+on:
+  push:
+    branches: [basalt-desktop-ampere-chat]
+    paths:
+      - '.github/workflows/build-native-ampere-chat.yml'
+      - 'basalt-native-ampere-chat/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 110
+    env:
+      AWS_LC_SYS_PREBUILT_NASM: '1'
+      CARGO_TERM_COLOR: always
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Patch pinned upstream and embed official uv
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bundle = Join-Path $env:GITHUB_WORKSPACE 'basalt-native-ampere-onefile'
+          git -c core.autocrlf=false clone --depth 1 --branch v0.1.2 https://github.com/jesdga95/basalt-desktop.git upstream
+          if ($LASTEXITCODE) { throw 'Clone failed' }
+          if ((git -C upstream rev-parse HEAD).Trim() -ne 'a1b2a130069a61c42b9f7fa9da4bca769878e4a1') { throw 'Pinned revision mismatch' }
+          foreach ($name in @('ampere-manager.patch','native-desktop.patch','web-agent.patch','native-web-setup.patch')) {
+            $patch = Join-Path $bundle $name
+            $text = [IO.File]::ReadAllText($patch).Replace("`r`n","`n")
+            [IO.File]::WriteAllText($patch,$text,[Text.UTF8Encoding]::new($false))
+            git -C upstream apply --check $patch
+            if ($LASTEXITCODE) { throw "Patch check failed: $name" }
+            git -C upstream apply $patch
+            if ($LASTEXITCODE) { throw "Patch failed: $name" }
+          }
+          python "$bundle/bundle_uv.py" upstream/desktop/bundle/web
+          if ($LASTEXITCODE) { throw 'Embedded uv preparation failed' }
+          & "upstream/desktop/bundle/web/uv.exe" --version
+          if ($LASTEXITCODE) { throw 'Embedded uv execution failed' }
+      - name: Apply native Claude chat and test SDK event bridge
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python basalt-native-ampere-chat/apply_chat.py upstream
+          if ($LASTEXITCODE) { throw 'Native chat source overlay failed' }
+          python basalt-native-ampere-chat/test_agent_bridge.py
+          if ($LASTEXITCODE) { throw 'Agent bridge tests failed' }
+          python basalt-native-ampere-chat/test_web_mcp.py
+          if ($LASTEXITCODE) { throw 'MCP bridge tests failed' }
+      - name: Test fallback search and auth/empty-page handling
+        shell: pwsh
+        run: python basalt-native-ampere-onefile/test_web_helper.py
+      - name: Install Rust toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustup target add --toolchain stable x86_64-pc-windows-msvc
+      - name: Test and compile native helpers
+        working-directory: upstream
+        shell: pwsh
+        run: |
+          cargo +stable test --release --locked -p basalt-agent --target x86_64-pc-windows-msvc web_port_request_limits
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo +stable build --release --locked -p basalt-manager -p basalt-agent --features basalt-manager/ampere --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $dir = 'desktop/bundle/windows-x64'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          $manifest = @{}
+          foreach ($name in @('basalt-manager.exe','basalt-agent.exe')) {
+            Copy-Item "target/x86_64-pc-windows-msvc/release/$name" "$dir/$name"
+            & "$dir/$name" --version
+            if ($LASTEXITCODE) { throw "$name failed smoke check" }
+            $manifest["windows-x64/$name"] = (Get-FileHash "$dir/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
+          }
+          [IO.File]::WriteAllText((Join-Path (Get-Location) 'desktop/bundle/manifest.json'),($manifest | ConvertTo-Json),[Text.UTF8Encoding]::new($false))
+      - name: Build native single-file Desktop
+        working-directory: upstream
+        shell: pwsh
+        run: |
+          cargo +stable build --locked --profile desktop -p basalt-desktop --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo +stable test --locked --profile desktop -p basalt-desktop --lib --target x86_64-pc-windows-msvc hybrid_events_are_scoped
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Package exact embedded executables
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item 'upstream/target/x86_64-pc-windows-msvc/desktop/basalt-desktop.exe' 'dist/Basalt-Ampere.exe'
+          python -c "from pathlib import Path; a=Path('dist/Basalt-Ampere.exe').read_bytes(); assert a[:2]==b'MZ'; d=Path('upstream/desktop/bundle'); assert all((d/n).read_bytes() in a for n in ('windows-x64/basalt-manager.exe','windows-x64/basalt-agent.exe','web/uv.exe')); print('Native EXE contains exact Manager, Agent and uv')"
+          if ($LASTEXITCODE) { throw 'Embedded binaries verification failed' }
+          Get-FileHash 'dist/Basalt-Ampere.exe' -Algorithm SHA256
+      - name: Test embedded web setup using the exact native Desktop EXE
+        shell: pwsh
+        timeout-minutes: 18
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $folder = Join-Path $env:RUNNER_TEMP 'Basalt OneFile Smoke'
+          New-Item -ItemType Directory -Force $folder | Out-Null
+          $app = Join-Path $folder 'Basalt-Ampere.exe'
+          Copy-Item 'dist/Basalt-Ampere.exe' $app
+          $env:BASALT_NATIVE_PROFILE = Join-Path $folder 'profile'
+          $web = Join-Path $env:BASALT_NATIVE_PROFILE 'agent/web'
+          $p = Start-Process $app -ArgumentList '--enable-web' -WorkingDirectory $folder -Wait -PassThru
+          if (Test-Path "$web/setup.log") { Get-Content "$web/setup.log" | Write-Host }
+          if ($p.ExitCode -ne 0 -or -not (Test-Path "$web/enabled")) { throw "Embedded web setup failed: $($p.ExitCode)" }
+          $py = Join-Path $web '.venv/Scripts/python.exe'
+          if (!(Test-Path $py)) { throw 'Python not created in profile' }
+          if (Test-Path "$web/managed-browser") { $env:PLAYWRIGHT_BROWSERS_PATH = Join-Path $web 'browsers' }
+          $out = '{"tool":"web_fetch","args":{"url":"https://example.com"}}' | & $py -I -X utf8 basalt-native-ampere-onefile/web_helper.py
+          $out | Write-Host
+          $result = $out | ConvertFrom-Json
+          if (!$result.ok -or !$result.text) { throw 'Live browser request failed' }
+          $p = Start-Process $app -ArgumentList '--enable-web' -WorkingDirectory $folder -Wait -PassThru
+          if ($p.ExitCode -ne 0 -or (Get-Content "$web/setup.log" -Raw) -match 'Install search and browser libraries') { throw 'Existing browser setup was not reused' }
+          $p = Start-Process $app -ArgumentList '--disable-web' -WorkingDirectory $folder -Wait -PassThru
+          if ($p.ExitCode -ne 0 -or (Test-Path "$web/enabled")) { throw 'Native disable failed' }
+          $rootItems = @(Get-ChildItem -Force $folder | Select-Object -ExpandProperty Name)
+          if ($rootItems.Count -ne 2 -or 'Basalt-Ampere.exe' -notin $rootItems -or 'profile' -notin $rootItems) { throw "Unexpected root files: $rootItems" }
+          Write-Host 'PASS: one-file EXE enabled and disabled web, reused dependencies and kept only EXE + profile.'
+      - name: Install original Claude Code SDK via the exact native EXE
+        shell: pwsh
+        timeout-minutes: 15
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $folder = Join-Path $env:RUNNER_TEMP 'Basalt Native Chat Smoke'
+          New-Item -ItemType Directory -Force $folder | Out-Null
+          $app = Join-Path $folder 'Basalt-Ampere.exe'
+          Copy-Item 'dist/Basalt-Ampere.exe' $app
+          $env:BASALT_NATIVE_PROFILE = Join-Path $folder 'profile'
+          $dir = Join-Path $env:BASALT_NATIVE_PROFILE 'agent/claude'
+          $p = Start-Process $app -ArgumentList '--install-hybrid-claude' -WorkingDirectory $folder -Wait -PassThru
+          if (Test-Path "$dir/setup.log") { Get-Content "$dir/setup.log" | Write-Host }
+          if ($p.ExitCode -ne 0 -or -not (Test-Path "$dir/claude-runtime.json")) { throw 'Claude Code installation failed' }
+          $exe = (Get-Content "$dir/claude-runtime.json" -Raw | ConvertFrom-Json).exe
+          & $exe --version
+          if ($LASTEXITCODE) { throw 'Original CLI smoke check failed' }
+          $py = Join-Path $dir '.venv/Scripts/python.exe'
+          & $py -I -c "from claude_agent_sdk import ClaudeAgentOptions,ClaudeSDKClient,StreamEvent,HookMatcher,ToolResultBlock,PermissionResultAllow; assert ClaudeAgentOptions(strict_mcp_config=True).strict_mcp_config; print('SDK API verified')"
+          if ($LASTEXITCODE) { throw 'SDK API validation failed' }
+      - name: Probe real Claude SDK against local synthetic Messages API
+        shell: pwsh
+        timeout-minutes: 5
+        continue-on-error: true
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'Basalt Native Chat Smoke/profile/agent/claude'
+          $exe = (Get-Content "$dir/claude-runtime.json" -Raw | ConvertFrom-Json).exe
+          $py = Join-Path $dir '.venv/Scripts/python.exe'
+          & $py -I basalt-native-ampere-chat/smoke_gateway.py $exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Check optional DeepSeek runtime installation
+        shell: pwsh
+        timeout-minutes: 15
+        continue-on-error: true
+        run: |
+          $folder = Join-Path $env:RUNNER_TEMP 'Basalt Native Chat Smoke'
+          $app = Join-Path $folder 'Basalt-Ampere.exe'
+          $env:BASALT_NATIVE_PROFILE = Join-Path $folder 'profile'
+          $dir = Join-Path $env:BASALT_NATIVE_PROFILE 'agent/claude'
+          $p = Start-Process $app -ArgumentList '--install-hybrid-dsh' -WorkingDirectory $folder -Wait -PassThru
+          if (Test-Path "$dir/setup.log") { Get-Content "$dir/setup.log" | Write-Host }
+          if ($p.ExitCode -ne 0 -or -not (Test-Path "$dir/dsh-runtime.json")) { throw 'DeepSeek runtime installation failed' }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: Basalt-Native-Ampere-Claude-Chat-Windows-x64
+          path: dist/Basalt-Ampere.exe
+          if-no-files-found: error
+          retention-days: 30
