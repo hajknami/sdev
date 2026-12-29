@@ -1,0 +1,55 @@
+name: Universal Basalt Ampere launcher checks
+on:
+  push:
+    branches: [basalt-desktop-ampere]
+    paths:
+      - '.github/workflows/test-native-universal-setup.yml'
+      - 'basalt-universal-setup/**'
+permissions:
+  contents: read
+jobs:
+  launcher:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Parse and test in Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-StrictMode -Version 2.0
+          $path = Join-Path $env:GITHUB_WORKSPACE 'basalt-universal-setup/Setup-Ampere.ps1'
+          $tokens=$null; $errors=$null
+          $ast=[System.Management.Automation.Language.Parser]::ParseFile($path,[ref]$tokens,[ref]$errors)
+          if ($errors.Count) { $errors | Format-List; throw 'PowerShell AST check failed' }
+          $defs=$ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst]},$false)
+          foreach ($def in $defs) { . ([scriptblock]::Create($def.Extent.Text)) }
+          $EngineTag = ''
+          $tmp=Join-Path $env:RUNNER_TEMP ('basalt-test-'+[guid]::NewGuid().ToString())
+          try {
+            $engine=Join-Path $tmp 'basalt-v0.11.0-ampere.2-windows-x64'
+            New-Item -ItemType Directory -Force (Join-Path $engine 'bin'),(Join-Path $engine 'serve'),(Join-Path $engine 'docs') | Out-Null
+            New-Item -ItemType File -Force (Join-Path $engine 'bin/basalt.exe') | Out-Null
+            $found=Find-LocalEngine -Requested $engine
+            if ($found.Tag -ne 'v0.11.0-ampere.2' -or $found.Path -ne $engine) { throw 'Named local engine discovery failed' }
+            $renamed=Join-Path $tmp 'custom-installed-engine'
+            Move-Item $engine $renamed
+            $EngineTag='v0.11.0-ampere.2'
+            $found=Find-LocalEngine -Requested $renamed
+            if ($found.Tag -ne $EngineTag -or $found.Path -ne $renamed) { throw 'Renamed local engine discovery failed' }
+            $cards=@(
+              [pscustomobject]@{Index=0;Name='NVIDIA GeForce RTX 3060';Memory=12288},
+              [pscustomobject]@{Index=1;Name='NVIDIA GeForce RTX 3080';Memory=10240}
+            )
+            if (((Select-Gpus -ampere $cards -GpuIndices '') | ForEach-Object {$_.Index}) -join ',' -ne '1,0') { throw 'Dual consumer GPU order failed' }
+            if (((Select-Gpus -ampere $cards -GpuIndices '0') | ForEach-Object {$_.Index}) -join ',' -ne '0') { throw 'Explicit single GPU failed' }
+            $other=@([pscustomobject]@{Index=5;Name='NVIDIA RTX A4000';Memory=16384})
+            if (((Select-Gpus -ampere $other -GpuIndices '') | ForEach-Object {$_.Index}) -join ',' -ne '5') { throw 'Non-GeForce single GPU failed' }
+            $other=@([pscustomobject]@{Index=2;Name='NVIDIA RTX A4000';Memory=16384},[pscustomobject]@{Index=7;Name='NVIDIA RTX A6000';Memory=49152})
+            if (((Select-Gpus -ampere $other -GpuIndices '') | ForEach-Object {$_.Index}) -join ',' -ne '7,2') { throw 'VRAM-based order failed' }
+            $rejected=$false
+            try { Select-Gpus -ampere $cards -GpuIndices '0,0' | Out-Null } catch { $rejected=$true }
+            if (-not $rejected) { throw 'Duplicate GPU was not rejected' }
+            Write-Host 'PASS: syntax, named/renamed local engine discovery, dual GPU ordering, single GPU, workstation GPUs, duplicate GPU rejection'
+          } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
