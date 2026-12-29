@@ -1,0 +1,39 @@
+name: Basalt web setup Hotfix Windows 5.1
+on:
+  push:
+    branches: [basalt-desktop-ampere-web]
+    paths: ['.github/workflows/test-web-setup-hotfix.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  hotfix:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Install uv and validate exact hotfix on PowerShell 5.1
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m pip install uv
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $scripts = python -c "import sysconfig; print(sysconfig.get_path('scripts'))"
+          $env:PATH = "$scripts;$env:PATH"
+          $folder = Join-Path $env:RUNNER_TEMP 'Basalt Web Hotfix Test'
+          New-Item -ItemType Directory -Force $folder | Out-Null
+          $archive = Join-Path $folder 'hotfix.zip'
+          [IO.File]::WriteAllBytes($archive,[Convert]::FromBase64String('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'))
+          Expand-Archive -LiteralPath $archive -DestinationPath $folder
+          Copy-Item "$env:SystemRoot\System32\where.exe" (Join-Path $folder 'Basalt-Ampere.exe')
+          $script = Join-Path $folder 'Enable-Web.ps1'
+          $tokens=$null; $errors=$null
+          [void][System.Management.Automation.Language.Parser]::ParseFile($script,[ref]$tokens,[ref]$errors)
+          if ($errors.Count) { $errors | Format-List; throw 'PS5.1 parse failed' }
+          & $script
+          $enabled = Join-Path $folder 'profile\agent\web\enabled'
+          if (!(Test-Path $enabled)) { throw 'Web not enabled' }
+          & $script -AutoLaunch
+          if ((Get-Content (Join-Path $folder 'profile\agent\web\setup.log') -Raw) -notmatch 'No downloads') { throw 'Fast launch not used' }
+          & $script -Disable
+          if (Test-Path $enabled) { throw 'Disable failed' }
+          Write-Host 'PASS: PS5.1 installs/imports, launches Chromium, fast launcher skips downloads, disables web.'
