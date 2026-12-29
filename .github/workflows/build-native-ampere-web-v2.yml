@@ -1,0 +1,134 @@
+name: Native Basalt Desktop Ampere Web v2 (Windows x64)
+on:
+  push:
+    branches: [basalt-desktop-ampere-web]
+    paths:
+      - '.github/workflows/build-native-ampere-web-v2.yml'
+      - 'basalt-native-ampere-web-v2/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      AWS_LC_SYS_PREBUILT_NASM: '1'
+      CARGO_TERM_COLOR: always
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Validate scripts and patch pinned upstream
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bundle = Join-Path $env:GITHUB_WORKSPACE 'basalt-native-ampere-web-v2'
+          $tokens=$null; $errors=$null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path $bundle 'Setup-Ampere.ps1'),[ref]$tokens,[ref]$errors)
+          if ($errors.Count) { $errors | Format-List; throw 'PowerShell syntax check failed' }
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path $bundle 'Enable-Web.ps1'),[ref]$tokens,[ref]$errors)
+          if ($errors.Count) { $errors | Format-List; throw 'Web installer syntax check failed' }
+          git -c core.autocrlf=false clone --depth 1 --branch v0.1.2 https://github.com/jesdga95/basalt-desktop.git upstream
+          if ($LASTEXITCODE) { throw 'Clone failed' }
+          if ((git -C upstream rev-parse HEAD).Trim() -ne 'a1b2a130069a61c42b9f7fa9da4bca769878e4a1') { throw 'Pinned revision mismatch' }
+          foreach ($name in @('ampere-manager.patch','native-desktop.patch','web-agent.patch')) {
+            $patch = Join-Path $bundle $name
+            $text = [IO.File]::ReadAllText($patch).Replace("`r`n","`n")
+            [IO.File]::WriteAllText($patch,$text,[Text.UTF8Encoding]::new($false))
+            git -C upstream apply --check $patch
+            if ($LASTEXITCODE) { throw "Patch check failed: $name" }
+            git -C upstream apply $patch
+            if ($LASTEXITCODE) { throw "Patch failed: $name" }
+          }
+      - name: Test the public web helper
+        shell: pwsh
+        run: python basalt-native-ampere-web-v2/test_web_helper.py
+      - name: Install Rust toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustup target add --toolchain stable x86_64-pc-windows-msvc
+      - name: Test Ampere and compile helpers
+        working-directory: upstream
+        shell: pwsh
+        run: |
+          cargo +stable test --release --locked -p basalt-agent --target x86_64-pc-windows-msvc web_port_request_limits
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo +stable build --release --locked -p basalt-manager -p basalt-agent --features basalt-manager/ampere --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $dir = 'desktop/bundle/windows-x64'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          $manifest = @{}
+          foreach ($name in @('basalt-manager.exe','basalt-agent.exe')) {
+            Copy-Item "target/x86_64-pc-windows-msvc/release/$name" "$dir/$name"
+            & "$dir/$name" --version
+            if ($LASTEXITCODE) { throw "$name failed smoke check" }
+            $manifest["windows-x64/$name"] = (Get-FileHash "$dir/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
+          }
+          [IO.File]::WriteAllText((Join-Path (Get-Location) 'desktop/bundle/manifest.json'),($manifest | ConvertTo-Json),[Text.UTF8Encoding]::new($false))
+      - name: Build native GPUI Desktop with embedded Ampere Manager
+        working-directory: upstream
+        shell: pwsh
+        run: |
+          cargo +stable build --locked --profile desktop -p basalt-desktop --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Check embedded binary identities and package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $bundle = Join-Path $env:GITHUB_WORKSPACE 'basalt-native-ampere-web-v2'
+          $app = Join-Path $bundle 'Basalt-Ampere.exe'
+          Copy-Item 'upstream/target/x86_64-pc-windows-msvc/desktop/basalt-desktop.exe' $app
+          python -c "from pathlib import Path; a=Path(r'basalt-native-ampere-web-v2/Basalt-Ampere.exe').read_bytes(); assert a[:2]==b'MZ'; d=Path('upstream/desktop/bundle/windows-x64'); assert all((d/n).read_bytes() in a for n in ('basalt-manager.exe','basalt-agent.exe')); print('Native EXE contains both exact helper binaries')"
+          if ($LASTEXITCODE) { throw 'Embedded binary verification failed' }
+          [IO.File]::WriteAllText((Join-Path $bundle 'desktop-sha256.txt'),(Get-FileHash $app -Algorithm SHA256).Hash,[Text.UTF8Encoding]::new($false))
+          Copy-Item 'upstream/LICENSE' (Join-Path $bundle 'LICENSE') -Force
+          if (Test-Path 'upstream/THIRD_PARTY_LICENSES') { Copy-Item 'upstream/THIRD_PARTY_LICENSES' $bundle }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: Basalt-Native-Ampere-Web-v2-Windows-x64
+          path: basalt-native-ampere-web-v2/
+          if-no-files-found: error
+          retention-days: 30
+  browser-smoke:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Install the same Python dependencies
+        shell: pwsh
+        run: |
+          python -m pip install -r basalt-native-ampere-web-v2/web-requirements.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m playwright install chromium
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Fetch a real public HTTPS page using Chromium
+        shell: pwsh
+        run: |
+          $req = '{"tool":"web_fetch","args":{"url":"https://example.com"}}'
+          $out = $req | python -X utf8 basalt-native-ampere-web-v2/web_helper.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $result = $out | ConvertFrom-Json
+          $out | Write-Host
+          if (-not $result.ok -or $result.title -notmatch 'Example Domain' -or -not $result.text) { throw 'Real Chromium fetch failed' }
+      - name: Test fallback search against live Internet (provider can throttle CI)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $out = '{"tool":"web_search","args":{"query":"Basalt LLM inference Github","max_results":3}}' | python -X utf8 basalt-native-ampere-web-v2/web_helper.py
+          $out | Write-Host
+          $result = $out | ConvertFrom-Json
+          if (-not $result.ok -or -not @($result.results).Count) { throw 'Search provider did not return results' }
+      - name: Test live search with Cyrillic query
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $out = '{"tool":"web_search","args":{"query":"Санкт-Петербург концерты афиша","region":"ru-ru","max_results":3}}' | python -X utf8 basalt-native-ampere-web-v2/web_helper.py
+          $out | Write-Host
+          $result = $out | ConvertFrom-Json
+          if (-not $result.ok -or -not @($result.results).Count) { throw 'All providers failed Russian search in CI' }
