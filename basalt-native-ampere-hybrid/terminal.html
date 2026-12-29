@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<style>__XTERM_CSS__
+html,body,#terminal{margin:0;width:100%;height:100%;overflow:hidden;background:#101112;}#terminal{box-sizing:border-box;padding:8px;}</style>
+</head><body><div id="terminal"></div>
+<script>__XTERM_JS__</script>
+<script>__FIT_JS__</script>
+<script>
+const term=new Terminal({fontSize:14,fontFamily:"Cascadia Mono, Consolas, monospace",cursorBlink:true,
+  scrollback:10000,allowProposedApi:false,theme:{background:"#101112",foreground:"#e9eaec"}});
+const fit=new FitAddon.FitAddon();
+term.loadAddon(fit);term.open(document.getElementById("terminal"));
+const post=(obj)=>window.ipc.postMessage(JSON.stringify(obj));
+term.onData(data=>post({kind:"input",data}));
+term.onBinary(data=>post({kind:"binary",data:Array.from(data,c=>c.charCodeAt(0))}));
+term.onResize(({cols,rows})=>post({kind:"resize",cols,rows}));
+const resize=()=>{try{fit.fit()}catch(_){}};
+new ResizeObserver(resize).observe(document.getElementById("terminal"));
+window.basaltWrite=(s)=>term.write(Uint8Array.from(atob(s),c=>c.charCodeAt(0)));
+resize();post({kind:"ready"});term.focus();
+</script></body></html>
