@@ -1,0 +1,51 @@
+name: Basalt Ampere Fix5 Windows build
+on:
+  push:
+    branches: [basalt-fix4-layoutobserver-build]
+    paths:
+      - '.github/workflows/basalt-fix5.yml'
+      - 'ci/Build-Basalt-Ampere-Chat-Fix5.ps1'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Build, test and verify embedded helpers
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $drive = Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Root -match '^[CD]:\\$' } | Sort-Object Free -Descending | Select-Object -First 1
+          if (!$drive) { throw 'No build drive found' }
+          $root = Join-Path $drive.Root ('bb-' + $env:GITHUB_RUN_ID + '-' + $env:GITHUB_RUN_ATTEMPT)
+          $out = Join-Path $env:GITHUB_WORKSPACE 'out'
+          "BASALT_ROOT=$root" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          & .\ci\Build-Basalt-Ampere-Chat-Fix5.ps1 -BuildRoot $root -OutputDir $out -Jobs 2
+          $exe = Join-Path $out 'Basalt-Ampere.exe'
+          if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'No verified output executable' }
+          $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText((Join-Path $out 'SHA256SUMS.txt'), "$hash  Basalt-Ampere.exe`n")
+      - name: Upload executable and SHA256
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: Basalt-Ampere-Fix5-Windows-x64
+          path: |
+            out/Basalt-Ampere.exe
+            out/SHA256SUMS.txt
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 7
+      - name: Upload build diagnostics
+        if: ${{ always() && env.BASALT_ROOT != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: Basalt-Fix5-build-logs
+          path: ${{ env.BASALT_ROOT }}/logs/*.log
+          if-no-files-found: warn
+          retention-days: 5
