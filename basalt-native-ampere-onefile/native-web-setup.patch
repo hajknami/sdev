@@ -1,0 +1,364 @@
+--- a/desktop/src/host/mod.rs
++++ b/desktop/src/host/mod.rs
+@@ -10,6 +10,7 @@
+ pub use instance::{Claim, Guard, Raise, claim};
+ pub use updates::Updates;
+ mod vault;
++mod web_setup;
+ use crate::{
+     bundle::LOCAL,
+     state::{list, text},
+@@ -27,6 +28,13 @@
+         .or_else(|| std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join("profile"))))
+ }
+ 
++/// Command-line hook for explicitly requested web setup, including the Windows packaging smoke test.
++pub fn configure_web_cli(profile: &std::path::Path, enabled: bool) -> Result<()> {
++    web_setup::cli(profile, enabled)
++}
++pub fn portable_notices(profile: &std::path::Path) -> Result<()> {
++    web_setup::write_notices(profile)
++}
+ /// An error as the window shows it: the messages of its chain, joined as sentences where they end one, so a context
+ /// such as "Could not connect." and its cause read "Could not connect. Connection refused." rather than "X.: Y".
+ pub fn message(e: &anyhow::Error) -> String {
+@@ -194,6 +202,9 @@
+                 self.store.lock().await.add(m)
+             }
+             "agent:request" => self.agent_request(args).await,
++            "web:status" => Ok(web_setup::status(&self.profile)),
++            "web:set" => web_setup::set(&self.profile, args[0].as_bool().context("Expected web enable/disable flag.")?).await,
++            "web:tidy" => web_setup::tidy(&self.profile),
+             "manager:startup" => self.ready().await?.call("GET", text(&args[0]), &V::Null).await,
+             "manager:stop-for-update" => self.stop_for_update(args).await,
+             "manager:request" => self.current().await?.call(text(&args[0]), text(&args[1]), &args[2]).await,
+--- /dev/null
++++ b/desktop/src/host/web_setup.rs
+@@ -0,0 +1,212 @@
++//! Optional, user-enabled browser/search bootstrap. All code and uv are embedded in Desktop.
++//! Python and Chromium are cached in the profile, never installed as system services.
++use anyhow::{Context, Result, bail, ensure};
++use serde_json::{Value, json};
++use sha2::{Digest, Sha256};
++use std::{
++    ffi::{OsStr, OsString},
++    fs::{self, OpenOptions},
++    io::Write,
++    path::{Path, PathBuf},
++    process::Stdio,
++    time::{Duration, SystemTime, UNIX_EPOCH},
++};
++
++static GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
++const UV: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/bundle/web/uv.exe"));
++const UV_LICENSES: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/bundle/web/UV-LICENSES.txt"));
++const LICENSE: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../LICENSE"));
++const THIRD_PARTY: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../THIRD_PARTY_LICENSES"));
++const CHECK_IMPORT: &str = "from ddgs import DDGS; from playwright.sync_api import sync_playwright; print('Web dependencies ready')";
++const CHECK_BROWSER: &str = r#"
++from ddgs import DDGS
++from playwright.sync_api import sync_playwright
++with sync_playwright() as pw:
++    with pw.chromium.launch(headless=True) as browser:
++        page = browser.new_page()
++        page.goto('about:blank')
++        assert page.url == 'about:blank'
++print('Chromium launch OK')
++"#;
++
++const LEGACY: &[&str] = &[
++    "__pycache__", "ampere-manager.patch", "native-desktop.patch", "web-agent.patch",
++    "BUILD.txt", "desktop-sha256.txt", "Enable-Web.cmd", "Enable-Web.ps1",
++    "LICENSE", "THIRD_PARTY_LICENSES", "README.md", "README.txt",
++    "Setup.cmd", "Setup-Ampere.ps1", "Start-Basalt-Web.vbs",
++    "test_web_helper.py", "web_helper.py", "web_setup_check.py",
++    "WEB-README.md", "web-requirements.txt",
++];
++
++fn web(profile: &Path) -> PathBuf { profile.join("agent").join("web") }
++fn python(dir: &Path) -> PathBuf { dir.join(".venv").join("Scripts").join("python.exe") }
++fn managed(dir: &Path) -> bool { dir.join("managed-browser").is_file() }
++
++fn install_root(profile: &Path) -> Option<PathBuf> {
++    let exe = std::env::current_exe().ok()?;
++    let root = exe.parent()?;
++    if exe.file_name()?.to_str()?.eq_ignore_ascii_case("Basalt-Ampere.exe") && profile == root.join("profile") {
++        Some(root.to_owned())
++    } else {
++        None
++    }
++}
++fn legacy_count(profile: &Path) -> usize {
++    install_root(profile).map_or(0, |root| {
++        LEGACY.iter().filter(|n| fs::symlink_metadata(root.join(n)).is_ok()).count()
++    })
++}
++
++pub(super) fn status(profile: &Path) -> Value {
++    let dir = web(profile);
++    json!({
++        "enabled": dir.join("enabled").is_file(),
++        "environment": python(&dir).is_file(),
++        "legacy_count": legacy_count(profile),
++    })
++}
++
++/// Keep all notices inside the portable profile too. They are also embedded in the EXE.
++pub(super) fn write_notices(profile: &Path) -> Result<()> {
++    let dir = profile.join("licenses");
++    fs::create_dir_all(&dir)?;
++    fs::write(dir.join("Basalt-LICENSE.txt"), LICENSE)?;
++    fs::write(dir.join("THIRD_PARTY_LICENSES.txt"), THIRD_PARTY)?;
++    fs::write(dir.join("uv-LICENSES.txt"), UV_LICENSES)?;
++    Ok(())
++}
++
++fn append_log(dir: &Path, text: &str) {
++    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(dir.join("setup.log")) {
++        let _ = writeln!(f, "{text}");
++    }
++}
++fn tail(s: &[u8]) -> String {
++    String::from_utf8_lossy(&s[s.len().saturating_sub(16384)..]).into_owned()
++}
++
++fn extract_uv(dir: &Path) -> Result<PathBuf> {
++    let path = dir.join("uv.exe");
++    if let Ok(m) = fs::symlink_metadata(&path)
++        && m.is_file() && m.len() == UV.len() as u64
++        && Sha256::digest(fs::read(&path)?) == Sha256::digest(UV)
++    {
++        return Ok(path);
++    }
++    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
++    tmp.write_all(UV)?;
++    tmp.as_file().sync_all()?;
++    tmp.persist(&path).map_err(|e| e.error)?;
++    Ok(path)
++}
++
++async fn run<I, S>(dir: &Path, program: &Path, args: I, phase: &str, browser_path: bool, seconds: u64) -> Result<()>
++where I: IntoIterator<Item=S>, S: AsRef<OsStr> {
++    append_log(dir, phase);
++    let mut cmd = super::process::command(program);
++    cmd.args(args)
++        .current_dir(dir)
++        .env("UV_CACHE_DIR",dir.join("cache"))
++        .env("UV_PYTHON_INSTALL_DIR",dir.join("python"))
++        .env("UV_NO_PROGRESS","1")
++        .env("UV_NO_CONFIG","1")
++        .env("UV_LINK_MODE","copy")
++        // A normal public package index, not an arbitrary index supplied by a workspace.
++        .env_remove("UV_INDEX")
++        .env_remove("UV_INDEX_URL")
++        .env_remove("UV_EXTRA_INDEX_URL")
++        .env_remove("UV_FIND_LINKS")
++        .env_remove("UV_DEFAULT_INDEX")
++        .env("PYTHONUTF8","1")
++        .stdout(Stdio::piped()).stderr(Stdio::piped());
++    if browser_path { cmd.env("PLAYWRIGHT_BROWSERS_PATH",dir.join("browsers")); }
++    let child = cmd.spawn().with_context(|| format!("{phase}: could not start {}",program.display()))?;
++    super::process::bind(&child);
++    let out = tokio::time::timeout(Duration::from_secs(seconds),child.wait_with_output()).await
++        .with_context(|| format!("{phase} timed out. See profile/agent/web/setup.log."))??;
++    append_log(dir, &tail(&out.stdout));
++    append_log(dir, &tail(&out.stderr));
++    ensure!(out.status.success(), "{phase} failed ({}). See profile/agent/web/setup.log.",out.status);
++    Ok(())
++}
++
++async fn check(dir: &Path, py: &Path, browser_path: bool) -> Result<()> {
++    run(dir, py, ["-I","-X","utf8","-c",CHECK_BROWSER], "Check browser and search dependencies", browser_path, 45).await
++}
++
++fn disable(dir: &Path) -> Result<()> {
++    match fs::remove_file(dir.join("enabled")) {
++        Ok(()) => Ok(()),
++        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
++        Err(e) => Err(e.into()),
++    }
++}
++
++pub(super) async fn set(profile: &Path, enabled: bool) -> Result<Value> {
++    let _guard = GATE.try_lock().map_err(|_| anyhow::anyhow!("Web setup is already running."))?;
++    let dir=web(profile);
++    if !enabled {
++        disable(&dir)?;
++        return Ok(status(profile));
++    }
++    fs::create_dir_all(&dir)?;
++    fs::write(dir.join("setup.log"),b"Basalt Desktop embedded web bootstrap\n")?;
++    write_notices(profile)?;
++    let py=python(&dir);
++    // Previous installations already have a venv and usually a cached Chromium.
++    // Reuse them without extra downloads if the actual browser check succeeds.
++    if py.is_file() && check(&dir,&py,managed(&dir)).await.is_ok() {
++        fs::write(dir.join("enabled"),b"enabled")?;
++        return Ok(status(profile));
++    }
++    disable(&dir)?;
++    let uv=extract_uv(&dir).context("Could not unpack the embedded uv installer.")?;
++    if !py.is_file() {
++        let args: Vec<OsString> = ["venv","--python","3.12","--clear"].into_iter().map(OsString::from)
++            .chain(std::iter::once(dir.join(".venv").into_os_string())).collect();
++        run(&dir,&uv,args,"Prepare Python 3.12",false,360).await?;
++    }
++    let args: Vec<OsString> = ["pip","install","--python"].into_iter().map(OsString::from)
++        .chain(std::iter::once(py.as_os_str().to_owned()))
++        .chain(["--link-mode","copy","--index-url","https://pypi.org/simple","ddgs==9.16.3","playwright==1.66.1"].into_iter().map(OsString::from)).collect();
++    run(&dir,&uv,args,"Install search and browser libraries",false,300).await?;
++    run(&dir,&py,["-I","-X","utf8","-c",CHECK_IMPORT],"Check web Python imports",false,30).await?;
++    // Use existing shared browser cache when possible; new installations keep the browser under profile.
++    if check(&dir,&py,managed(&dir)).await.is_err() {
++        run(&dir,&py,["-I","-m","playwright","install","chromium"],"Download Chromium",true,600).await?;
++        check(&dir,&py,true).await?;
++        fs::write(dir.join("managed-browser"),b"enabled")?;
++    }
++    fs::write(dir.join("enabled"),b"enabled")?;
++    Ok(status(profile))
++}
++
++/// Only on explicit user action: move old distribution sidecars, never delete files.
++/// The model, engine, chats, profile and running program are not in the allowlist.
++pub(super) fn tidy(profile: &Path) -> Result<Value> {
++    let root=install_root(profile).context("This cleanup is only for the portable EXE next to its profile.")?;
++    let names: Vec<_> = LEGACY.iter().filter(|n| fs::symlink_metadata(root.join(n)).is_ok()).collect();
++    if names.is_empty() { return Ok(status(profile)); }
++    let n=SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
++    let dest=profile.join("legacy-package").join(n.to_string());
++    fs::create_dir_all(&dest)?;
++    for name in &names {
++        fs::rename(root.join(name),dest.join(name))
++            .with_context(|| format!("Could not move {name}. Files already moved are safe in {}",dest.display()))?;
++    }
++    let mut result=status(profile);
++    result["moved"]=json!(names.len());
++    result["archive"]=json!(dest.to_string_lossy());
++    Ok(result)
++}
++
++pub(super) fn cli(profile: &Path, enabled: bool) -> Result<()> {
++    let rt=tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
++    match rt.block_on(set(profile,enabled)) {
++        Ok(_) => Ok(()),
++        Err(e) => {
++            append_log(&web(profile),&format!("Setup failed: {e:#}"));
++            bail!("{e:#}");
++        }
++    }
++}
+--- a/desktop/src/main.rs
++++ b/desktop/src/main.rs
+@@ -11,7 +11,12 @@
+             _instance = guard;
+             Some(raises)
+         }
+-        Some(basalt_desktop::host::Claim::Taken) => return,
++        Some(basalt_desktop::host::Claim::Taken) => {
++            if std::env::args().nth(1).is_some_and(|a| matches!(a.as_str(), "--enable-web" | "--disable-web")) {
++                std::process::exit(1);
++            }
++            return;
++        },
+         Some(basalt_desktop::host::Claim::Stuck) => {
+             eprintln!("Basalt is already open and did not answer.");
+             std::process::exit(1);
+@@ -22,5 +27,17 @@
+         }
+         None => None,
+     };
++    if let Some(profile) = basalt_desktop::host::profile() {
++        let _ = basalt_desktop::host::portable_notices(&profile);
++        if let Some(arg) = std::env::args().nth(1) {
++            if matches!(arg.as_str(), "--enable-web" | "--disable-web") {
++                if let Err(e) = basalt_desktop::host::configure_web_cli(&profile, arg == "--enable-web") {
++                    eprintln!("{e:#}");
++                    std::process::exit(1);
++                }
++                return;
++            }
++        }
++    }
+     ui::run(raises);
+ }
+--- a/desktop/src/agent_settings.rs
++++ b/desktop/src/agent_settings.rs
+@@ -24,6 +24,43 @@
+             }
+         });
+         self.load_folders();
++        if self.data("web-busy") != true {
++            self.call("web:status", json!([]), |s, v| { s.cache.insert("web-status".into(), v); });
++        }
++    }
++    pub fn configure_web(&mut self, enable: bool) {
++        if self.data("web-busy") == true || self.modal.as_deref() != Some("agent-settings") {
++            return;
++        }
++        self.cache.insert("web-busy".into(), json!(true));
++        self.error.clear();
++        self.request("web:set", json!([enable]), |s, r| {
++            s.cache.remove("web-busy");
++            match r {
++                Ok(v) => { s.cache.insert("web-status".into(), v); }
++                Err(e) => {
++                    s.error=e;
++                    s.call("web:status", json!([]), |s, v| { s.cache.insert("web-status".into(), v); });
++                }
++            }
++        });
++    }
++    pub fn tidy_web_package(&mut self) {
++        if self.data("web-busy") == true || self.modal.as_deref() != Some("agent-settings") {
++            return;
++        }
++        self.cache.insert("web-busy".into(), json!(true));
++        self.error.clear();
++        self.request("web:tidy", json!([]), |s,r| {
++            s.cache.remove("web-busy");
++            match r {
++                Ok(v) => {
++                    s.cache.insert("web-status".into(), v);
++                    s.notice = "Old setup files moved into profile/legacy-package. Nothing was deleted.".into();
++                }
++                Err(e) => s.error=e,
++            }
++        });
+     }
+     pub(crate) fn load_folders(&mut self) {
+         let rev = self.data("folders-rev").as_u64().unwrap_or_default() + 1;
+--- a/desktop/src/ui/agent_view.rs
++++ b/desktop/src/ui/agent_view.rs
+@@ -111,8 +111,32 @@
+                 SOFT,
+             )));
+         }
++        let web = s.data("web-status");
++        let web_on = web["enabled"] == true;
++        let web_busy = s.data("web-busy") == true;
++        let web_hint = if web_busy {
++            "Preparing or updating web tools. First installation can take a few minutes."
++        } else {
++            "Public search: DuckDuckGo, Yandex, Brave, Bing, Google or Mojeek. Never send secrets. Browser starts on request."
++        };
++        let internet = item("Internet access", web_hint).child(toggle_switch(web_on, web_busy));
++        let internet = if web_busy || !web.is_object() {
++            internet.id("agent-web-toggle")
++        } else {
++            action(cx, "agent-web-toggle", internet.hover(|d| d.bg(rgb(HOVER))), move |s| s.configure_web(!web_on))
++        };
++        let mut web_group = group("Web tools").child(internet);
++        if web_on && !web_busy {
++            web_group = web_group.child(item("Repair web tools", "Check Python and Chromium; download missing components.")
++                .child(action(cx, "agent-web-repair", settings_view::face("Repair"), |s| s.configure_web(true))));
++        }
++        if web["legacy_count"].as_u64().unwrap_or(0) > 0 && !web_busy {
++            web_group = web_group.child(item("Clean install folder", "Moves old setup scripts, patches and notices into profile/legacy-package. No files are deleted.")
++                .child(action(cx, "agent-web-tidy", settings_view::face("Move files"), State::tidy_web_package)));
++        }
+         col()
+             .flex_none()
++            .child(web_group)
+             .child(
+                 group("Limits")
+                     .child(rounds("tool_rounds", "agent-tool", "Tool rounds", "Per message. 0 is no limit."))
