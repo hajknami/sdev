@@ -1,0 +1,312 @@
+diff --git a/common/Cargo.toml b/common/Cargo.toml
+--- a/common/Cargo.toml
++++ b/common/Cargo.toml
+@@ -6,6 +6,9 @@
+ repository.workspace = true
+ description = "Code shared by the Basalt Desktop, Agent and Manager"
+ publish = false
++
++[features]
++ampere = []
+ 
+ [dependencies]
+ tempfile = "3.27.0"
+diff --git a/common/src/packs.rs b/common/src/packs.rs
+--- a/common/src/packs.rs
++++ b/common/src/packs.rs
+@@ -254,7 +254,8 @@
+ pub fn recommend(versions: &[Version]) -> Option<usize> {
+     let starts = || versions.iter().enumerate().filter_map(|(i, v)| Some((i, v.fit?, v)));
+     let good = |f: Fit, v: &Version| native(v.file) && f.tier < Tier::Ssd;
+-    let only_native = starts().any(|(_, f, v)| good(f, v));
++    // Ampere runs these formats through fallback kernels; do not prefer them as hardware-native.
++    let only_native = !cfg!(feature = "ampere") && starts().any(|(_, f, v)| good(f, v));
+     starts()
+         .filter(|(_, f, v)| !only_native || good(*f, v))
+         .min_by_key(|(_, f, v)| {
+diff --git a/manager/Cargo.toml b/manager/Cargo.toml
+--- a/manager/Cargo.toml
++++ b/manager/Cargo.toml
+@@ -6,6 +6,9 @@
+ repository.workspace = true
+ description = "Basalt Manager: the service on a GPU machine that installs, configures and runs the Basalt engine"
+ publish = false
++
++[features]
++ampere = ["basalt-common/ampere"]
+ 
+ [target.'cfg(windows)'.dependencies]
+ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_JobObjects", "Win32_System_Threading"] }
+diff --git a/manager/src/engine/manifest.rs b/manager/src/engine/manifest.rs
+--- a/manager/src/engine/manifest.rs
++++ b/manager/src/engine/manifest.rs
+@@ -104,6 +104,19 @@
+ }
+ 
+ pub async fn prepare(http: &Client, tag: &str, asset: &Asset, dir: &Path) -> Result<Archive, String> {
++    if cfg!(feature = "ampere") {
++        if !super::source::ampere_asset(tag, asset) {
++            return Err("Not a trusted SM 8.6 Basalt-Ampere release archive.".into());
++        }
++        let machine = crate::api::probe().await;
++        let problems = super::source::platform_problems(&machine);
++        if !problems.is_empty() {
++            return Err(problems.join("; "));
++        }
++        // The archive is verified against its SHA-256 AND GitHub's signed build provenance in download(),
++        // before any unpacking, Python setup, execution or .manifest-verified marker.
++        return Ok(Archive { size: asset.size, sha256: asset.sha256.clone(), verified: true });
++    }
+     let driver = if legacy(tag) { None } else { crate::api::probe().await.driver };
+     let key = PublicKey::from_base64(PUBLIC_KEY).map_err(|e| e.to_string())?;
+     resolve(http, tag, asset, dir, driver.as_deref(), &key).await
+@@ -150,6 +163,33 @@
+         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+         Err(e) => Err(format!("Cannot remove the unverified archive {}: {e}", path.display())),
+     }
++}
++
++/// Verify the fork's SLSA build provenance using the official GitHub CLI. A failed
++/// verification is fatal, not a fallback to an unsigned archive.
++async fn attest_ampere(path: &Path, url: &str) -> Result<(), String> {
++    let prefix = format!("https://github.com/{}/releases/download/", super::source::AMPERE_REPO);
++    let (tag, name) = url.strip_prefix(&prefix).and_then(|s| s.split_once('/'))
++        .ok_or("Unexpected Ampere release URL")?;
++    if !super::source::ampere_tag(tag) || path.file_name().and_then(|n| n.to_str()) != Some(name) {
++        return Err("The Ampere archive identity does not match the release.".into());
++    }
++    let source_ref = format!("refs/tags/{tag}");
++    let signer = format!("{}/.github/workflows/release.yml", super::source::AMPERE_REPO);
++    let cli = if cfg!(windows) { "gh.exe" } else { "gh" };
++    let result = tokio::time::timeout(Duration::from_secs(180),
++        crate::engine::command(cli)
++            .args(["attestation", "verify"])
++            .arg(path)
++            .args(["--repo", super::source::AMPERE_REPO, "--signer-workflow", &signer, "--source-ref", &source_ref])
++            .kill_on_drop(true)
++            .output()
++    ).await.map_err(|_| "GitHub attestation verification timed out".to_string())?
++        .map_err(|e| format!("Cannot run GitHub CLI (gh): {e}. Install gh and sign in with gh auth login."))?;
++    if !result.status.success() {
++        return Err(format!("Ampere archive provenance verification failed: {}", String::from_utf8_lossy(&result.stderr).trim()));
++    }
++    Ok(())
+ }
+ 
+ impl Archive {
+@@ -183,6 +223,12 @@
+                 self.size
+             ));
+         }
++        if cfg!(feature = "ampere") {
++            if let Err(e) = attest_ampere(path, url).await {
++                discard(path)?;
++                return Err(e);
++            }
++        }
+         Ok(())
+     }
+ }
+diff --git a/manager/src/engine/source.rs b/manager/src/engine/source.rs
+--- a/manager/src/engine/source.rs
++++ b/manager/src/engine/source.rs
+@@ -120,6 +120,31 @@
+     v.split(['.', '-']).map(|p| p.parse().unwrap_or(0)).collect()
+ }
+ 
++pub const AMPERE_REPO: &str = "dunkman/Basalt-Ampere";
++
++/// Release archives built for sm_86, with attestation support from v0.11.0-ampere.4 onward.
++pub fn ampere_tag(tag: &str) -> bool {
++    let Some(s) = tag.strip_prefix('v') else { return false };
++    let Ok(v) = semver::Version::parse(s) else { return false };
++    let Some(n) = v.pre.as_str().strip_prefix("ampere.").and_then(|n| n.parse::<u64>().ok()) else {
++        return false;
++    };
++    v.build.is_empty() && (v.major, v.minor, v.patch) >= (0, 11, 0)
++        && ((v.major, v.minor, v.patch) > (0, 11, 0) || n >= 4)
++}
++
++pub fn ampere_asset(tag: &str, a: &Asset) -> bool {
++    let ext = match a.os.as_str() {
++        "windows" => "zip",
++        "linux" => "tar.gz",
++        _ => return false,
++    };
++    ampere_tag(tag) && a.arch == "x64" && a.size > 0
++        && a.sha256.len() == 64 && a.sha256.bytes().all(|b| b.is_ascii_hexdigit())
++        && a.name == format!("basalt-{tag}-{}-x64.{ext}", a.os)
++        && a.url == format!("https://github.com/{AMPERE_REPO}/releases/download/{tag}/{}", a.name)
++}
++
+ /// The platform rules of docs/platforms.md, as problems with their fixes. Empty when the machine fits.
+ pub fn platform_problems(m: &Machine) -> Vec<String> {
+     let mut p = Vec::new();
+@@ -128,13 +153,25 @@
+         p.push("The engine does not run on macOS: pair a Linux or Windows GPU machine instead".to_string());
+         return p;
+     }
+-    match m.gpus.first() {
+-        None => p.push("No NVIDIA GPU found: Basalt needs a Blackwell card (compute capability 12.0)".into()),
+-        Some(g) if g.sm != want_sm => p.push(format!(
+-            "GPU 0 is {} (compute capability {}): the main card must be Blackwell, compute capability {want_sm}",
+-            g.name, g.sm
+-        )),
+-        _ => {}
++    if cfg!(feature = "ampere") {
++        if m.arch != "x64" || !matches!(m.os.as_str(), "windows" | "linux") {
++            p.push("This Ampere edition requires Windows or Linux x64.".into());
++        }
++        if !m.gpus.iter().any(|g| g.sm == "8.6") {
++            p.push("No NVIDIA SM 8.6 GPU found: this Ampere edition needs an RTX 30-series or compatible RTX A-series card.".into());
++        }
++        if m.driver.is_none() {
++            p.push("Could not read NVIDIA driver version: install an R580 or newer driver.".into());
++        }
++    } else {
++        match m.gpus.first() {
++            None => p.push("No NVIDIA GPU found: Basalt needs a Blackwell card (compute capability 12.0)".into()),
++            Some(g) if g.sm != want_sm => p.push(format!(
++                "GPU 0 is {} (compute capability {}): the main card must be Blackwell, compute capability {want_sm}",
++                g.name, g.sm
++            )),
++            _ => {}
++        }
+     }
+     if let Some(d) = &m.driver {
+         let v = version_tuple(d);
+@@ -162,7 +199,8 @@
+ 
+ pub fn choose(m: &Machine, tag: String, date: String, assets: Vec<Asset>) -> Release {
+     let mut problems = platform_problems(m);
+-    let pick = assets.iter().find(|a| a.os == m.os && a.arch == m.arch).cloned();
++    let pick = assets.iter().find(|a| a.os == m.os && a.arch == m.arch
++        && (!cfg!(feature = "ampere") || ampere_asset(&tag, a))).cloned();
+     if pick.is_none() && m.os != "macos" {
+         problems.push(format!("{tag} has no archive for {}-{}", m.os, m.arch));
+     }
+@@ -192,6 +230,8 @@
+ const ANSWER_MODELS: &str = "GitHub did not give the list of models. Try again in a few minutes.";
+ 
+ pub async fn releases(http: &reqwest::Client, repo: &str, m: &Machine) -> Result<Vec<Release>, String> {
++    // Never mix Blackwell engine releases into the Ampere edition.
++    let repo = if cfg!(feature = "ampere") { AMPERE_REPO } else { repo };
+     // every published release, newest first: GitHub pages them a hundred at a time
+     let mut out = Vec::new();
+     for page in 1..=5 {
+@@ -213,7 +253,9 @@
+             .flatten()
+             .filter_map(|r| Some((r["tag_name"].as_str()?, note_line(r["body"].as_str().unwrap_or("")))))
+             .collect();
+-        out.extend(parse_releases(&api).into_iter().map(|(t, d, a)| {
++        out.extend(parse_releases(&api).into_iter()
++            .filter(|(t, _, _)| !cfg!(feature = "ampere") || ampere_tag(t))
++            .map(|(t, d, a)| {
+             let note = notes.get(t.as_str()).cloned().unwrap_or_default();
+             Release { notes: note, ..choose(m, t, d, a) }
+         }));
+@@ -566,7 +608,8 @@
+     if let Some(dir) = engine {
+         return models_json(dir);
+     }
+-    let url = format!("https://raw.githubusercontent.com/{repo}/main/docs/models/models.json");
++    let (repo, branch) = if cfg!(feature = "ampere") { (AMPERE_REPO, "ampere-sm86") } else { (repo, "main") };
++    let url = format!("https://raw.githubusercontent.com/{repo}/{branch}/docs/models/models.json");
+     let resp = http.get(&url).send().await.map_err(|e| plain(&url, e, OFFLINE_MODELS))?;
+     if !resp.status().is_success() {
+         return Err(plain(&url, format!("HTTP {}", resp.status()), ANSWER_MODELS));
+@@ -896,3 +939,54 @@
+         assert_eq!(d.lines[0].label, "Port 18080 on 127.0.0.1 is free");
+     }
+ }
++
++#[cfg(all(test, feature = "ampere"))]
++mod ampere_port_tests {
++    use super::*;
++    use crate::hw::Gpu;
++
++    fn card(index: u32, name: &str, sm: &str, vram_mib: u64) -> Gpu {
++        Gpu { index, name: name.into(), sm: sm.into(), vram_mib, used_mib: 0 }
++    }
++
++    #[test]
++    fn ampere_port_release_identity() {
++        let tag = "v0.11.0-ampere.4";
++        let name = format!("basalt-{tag}-windows-x64.zip");
++        let asset = Asset {
++            url: format!("https://github.com/{AMPERE_REPO}/releases/download/{tag}/{name}"),
++            name, os: "windows".into(), arch: "x64".into(), size: 1024, sha256: "a".repeat(64),
++        };
++        assert!(ampere_asset(tag, &asset));
++        assert!(!ampere_tag("v0.11.0"));
++        assert!(!ampere_tag("v0.11.0-ampere.2"));
++        assert!(!ampere_tag("v0.11.0-ampere.4+other"));
++        let mut bad = asset.clone();
++        bad.url = bad.url.replace(AMPERE_REPO, "untrusted/fork");
++        assert!(!ampere_asset(tag, &bad));
++        let mut bad = asset.clone();
++        bad.name = "basalt-v0.11.0-ampere.4-windows-x64-sm80.zip".into();
++        assert!(!ampere_asset(tag, &bad));
++    }
++
++    #[test]
++    fn ampere_port_dual_gpu_order() {
++        let cards = vec![
++            card(0, "NVIDIA GeForce RTX 3060", "8.6", 12288),
++            card(1, "NVIDIA GeForce RTX 3080", "8.6", 10240),
++            card(2, "NVIDIA Other", "12.0", 32768),
++        ];
++        let indices: Vec<_> = crate::recommend::compatible(&cards).map(|g| g.index).collect();
++        assert_eq!(indices, vec![1, 0]);
++        let m = Machine {
++            os: "windows".into(), os_name: "Windows".into(), arch: "x64".into(),
++            glibc: None, cpu: String::new(), cores: 8, ram_mib: 32768, ram_free_mib: 30000,
++            disks: vec![], gpus: cards, driver: Some("621.14".into()), cuda: Some("13.5".into()),
++            problems: vec![],
++        };
++        assert!(platform_problems(&m).is_empty());
++        let mut old = m;
++        old.gpus.retain(|g| g.sm != "8.6");
++        assert!(!platform_problems(&old).is_empty());
++    }
++}
+diff --git a/manager/src/recommend.rs b/manager/src/recommend.rs
+--- a/manager/src/recommend.rs
++++ b/manager/src/recommend.rs
+@@ -209,7 +209,23 @@
+ }
+ 
+ pub fn compatible(gpus: &[Gpu]) -> impl Iterator<Item = &Gpu> {
+-    gpus.iter().filter(|g| matches!(g.sm.as_str(), "12.0" | "12.1"))
++    let mut cards: Vec<&Gpu> = gpus.iter().filter(|g| {
++        if cfg!(feature = "ampere") { g.sm == "8.6" } else { matches!(g.sm.as_str(), "12.0" | "12.1") }
++    }).collect();
++    if cfg!(feature = "ampere") {
++        // Prefer the more capable consumer GPU for primary compute, not just GPU 0.
++        // The engine still receives the actual nvidia-smi indices, never forged SM values.
++        let rank = |g: &Gpu| {
++            let name = card_key(&g.name);
++            ["3090 ti", "3090", "3080 ti", "3080", "3070 ti", "3070", "3060 ti", "3060", "3050"]
++                .iter().position(|n| name.contains(*n)).unwrap_or(usize::MAX)
++        };
++        // For workstation/mixed cards preserve discovery order rather than guessing.
++        if cards.iter().all(|g| rank(g) != usize::MAX) {
++            cards.sort_by_key(|g| rank(g));
++        }
++    }
++    cards.into_iter()
+ }
+ 
+ /// The tier a plan puts a model in: the engine's own verdict, with the RAM it needs there (`packs::fit`).
+diff --git a/manager/src/settings.rs b/manager/src/settings.rs
+--- a/manager/src/settings.rs
++++ b/manager/src/settings.rs
+@@ -55,7 +55,7 @@
+             share_port: DEFAULT_SHARE_PORT,
+             share_key: true,
+             engine_wrapper: Vec::new(),
+-            engine_repo: "jesdga95/basalt".into(),
++            engine_repo: if cfg!(feature = "ampere") { "dunkman/Basalt-Ampere" } else { "jesdga95/basalt" }.into(),
+             engine_keep: DEFAULT_ENGINE_KEEP,
+         }
+     }
