@@ -1,0 +1,84 @@
+--- a/desktop/build.rs
++++ b/desktop/build.rs
+@@ -71,10 +71,6 @@
+     };
+     let local = format!("{os}-{arch}");
+-    let mut targets = vec!["linux-x64", "macos-arm64", "macos-x64"];
+-    for t in ["windows-x64", "linux-arm64"] {
+-        if t == local || root.join(t).exists() {
+-            targets.push(t);
+-        }
+-    }
++    assert_eq!(local, "windows-x64", "This native Ampere package targets Windows x64 only");
++    let targets = vec![local.as_str()];
+     let mut entries = String::from("&[");
+     for (target, kind) in targets.into_iter().map(|t| (t, "manager")).chain([(local.as_str(), "agent")]) {
+--- a/desktop/src/bundle.rs
++++ b/desktop/src/bundle.rs
+@@ -65,5 +65,5 @@
+     fn every_manager_is_embedded_and_restores_damaged_cache() {
+         let dir = tempfile::tempdir().unwrap();
+-        for target in ["linux-x64", "macos-arm64", "macos-x64"] {
++        for target in [LOCAL] {
+             find("manager", target).unwrap();
+         }
+--- a/desktop/src/host/mod.rs
++++ b/desktop/src/host/mod.rs
+@@ -25,5 +25,5 @@
+     std::env::var_os("BASALT_NATIVE_PROFILE")
+         .map(PathBuf::from)
+-        .or_else(|| dirs::data_dir().map(|dir| dir.join("Basalt Desktop")))
++        .or_else(|| std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join("profile"))))
+ }
+ 
+@@ -415,5 +415,6 @@
+         let updates = Updates::default();
+         let name = sysinfo::System::host_name()?;
+-        let host = Arc::new_cyclic(|this| Host {
++        let local_manager = process::LocalManager::for_profile(&profile);
++        let host = Arc::new_cyclic(|this| Host {
+             this: this.clone(),
+             upgrades: Default::default(),
+@@ -425,5 +426,5 @@
+             agent: Mutex::default(),
+             local: Mutex::default(),
+-            local_manager: Default::default(),
++            local_manager,
+             store: Mutex::new(store),
+             connections: Mutex::default(),
+--- a/desktop/src/host/process.rs
++++ b/desktop/src/host/process.rs
+@@ -84,9 +84,14 @@
+     pub options: Vec<std::ffi::OsString>,
+ }
+ impl Default for LocalManager {
+     fn default() -> Self {
+         Self { port: 7443, options: Vec::new() }
+     }
+ }
++impl LocalManager {
++    pub fn for_profile(profile: &Path) -> Self {
++        Self { port: 17444, options: vec!["--data-dir".into(), profile.join("manager").into_os_string(), "--port".into(), "17444".into()] }
++    }
++}
+ pub struct Agent {
+     pub(super) child: Child,
+--- a/desktop/src/host/updates.rs
++++ b/desktop/src/host/updates.rs
+@@ -111,5 +111,7 @@
+ }
+ 
+-fn installation() -> Result<(PathBuf, Option<VelopackLocatorConfig>)> {
++fn installation() -> Result<(PathBuf, Option<VelopackLocatorConfig>)> {
++    // Portable Ampere edition must never be replaced by an upstream Blackwell update.
++    if cfg!(windows) { bail!("Portable Ampere build: updates are installed manually."); }
+     let app = auto_locate_app_manifest(LocationContext::FromCurrentExe)
+         .context("Install the packaged release of Basalt to enable updates.")?;
+@@ -169,5 +171,6 @@
+ pub struct Updates(Arc<SyncMutex<Option<Pending>>>, Arc<std::sync::atomic::AtomicBool>);
+ impl Updates {
+-    pub fn startup() {
++    pub fn startup() {
++        if cfg!(windows) { return; }
+         // Handle installer hooks before launching GPUI. A cached package always needs signed metadata.
+         let mut app = velopack::VelopackApp::build().set_auto_apply_on_startup(false);
